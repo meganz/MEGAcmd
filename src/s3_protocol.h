@@ -91,8 +91,10 @@ struct AccessKey
     std::string mSecret;
     bool mReadOnly = false;
     std::set<std::string> mBuckets; // empty: every served bucket
+    bool mNoBuckets = false; // only what bucket policies allow
 
     bool allowsBucket(const std::string& bucket) const;
+    bool isAdmin() const { return !mReadOnly && !mNoBuckets && mBuckets.empty(); } // can change bucket policies
 
     static AccessKey generate(const std::string& label, bool readOnly, std::set<std::string> buckets);
     std::string serialize() const;

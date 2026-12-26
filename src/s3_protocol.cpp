@@ -602,7 +602,7 @@ std::unique_ptr<Digest> Digest::create(const std::string& name)
 
 bool AccessKey::allowsBucket(const std::string& bucket) const
 {
-    return mBuckets.empty() || mBuckets.count(bucket) > 0;
+    return !mNoBuckets && (mBuckets.empty() || mBuckets.count(bucket) > 0);
 }
 
 AccessKey AccessKey::generate(const std::string& label, bool readOnly, std::set<std::string> buckets)
@@ -619,6 +619,10 @@ AccessKey AccessKey::generate(const std::string& label, bool readOnly, std::set<
 std::string AccessKey::serialize() const
 {
     std::string out = mLabel + ":" + mId + ":" + mSecret + ":" + (mReadOnly ? "ro" : "rw") + ":";
+    if (mNoBuckets)
+    {
+        return out + "-";
+    }
     if (mBuckets.empty())
     {
         return out + "*";
@@ -643,7 +647,8 @@ std::optional<AccessKey> AccessKey::deserialize(const std::string& s)
     k.mId = parts[1];
     k.mSecret = parts[2];
     k.mReadOnly = parts[3] == "ro";
-    if (parts[4] != "*")
+    k.mNoBuckets = parts[4] == "-";
+    if (parts[4] != "*" && !k.mNoBuckets)
     {
         for (const auto& b : split(parts[4], ','))
         {

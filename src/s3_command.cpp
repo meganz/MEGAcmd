@@ -117,6 +117,16 @@ void S3Command::save()
     }
 }
 
+static void savePolicies(const s3::Server::Policies& policies)
+{
+    std::list<std::string> entries;
+    for (const auto& [bucket, json] : policies)
+    {
+        entries.push_back(bucket + ":" + s3::uriEncode(json));
+    }
+    ConfigurationManager::savePropertyValueList("s3_policies", entries);
+}
+
 bool S3Command::startServer(int port, bool localOnly, std::string& error)
 {
     s3::ServerOptions options;
@@ -126,6 +136,34 @@ bool S3Command::startServer(int port, bool localOnly, std::string& error)
     auto server = std::make_unique<s3::Server>(std::make_shared<s3::MegaBackend>(mApi), options);
     server->setBuckets(mBuckets);
     server->setKeys(mKeys);
+
+    s3::Server::Policies policies;
+    for (const auto& entry : ConfigurationManager::getConfigurationValueList("s3_policies"))
+    {
+        const size_t colon = entry.find(':');
+        const std::string bucket = entry.substr(0, colon);
+        if (colon != std::string::npos && mBuckets.count(bucket))
+        {
+            policies[bucket] = s3::uriDecode(entry.substr(colon + 1));
+        }
+    }
+    try
+    {
+        // Called by the threads of the server, that stopServer waits for with mMutex locked: it must not be used there
+        server->setPolicies(policies, [this](const s3::Server::Policies& all) {
+            if (!mLoggedOut)
+            {
+                savePolicies(all);
+            }
+        });
+    }
+    catch (const s3::S3Error& e)
+    {
+        error = std::string("invalid bucket policy in the configuration: ") + e.what(); // it could have a Deny
+        return false;
+    }
+    // Forget those of buckets that were removed while the server was not running: the name could be reused
+    savePolicies(policies);
     if (!server->start(error))
     {
         return false;
@@ -148,6 +186,7 @@ void S3Command::applyLogout()
         stopServer();
         mBuckets.clear();
         mKeys.clear();
+        mRestored = false;
     }
 }
 
@@ -180,10 +219,15 @@ void S3Command::restore()
 {
     std::lock_guard<std::mutex> g(mMutex);
     applyLogout();
-    if (mServer)
+    if (!mServer)
     {
-        return;
+        restoreFromConfiguration();
     }
+}
+
+void S3Command::restoreFromConfiguration()
+{
+    mRestored = true;
     load();
     const int port = ConfigurationManager::getConfigurationValue("s3_port", -1);
     if (port == -1 || mBuckets.empty())
@@ -207,6 +251,15 @@ void S3Command::execute(const std::vector<std::string>& words, const std::map<st
 {
     std::lock_guard<std::mutex> g(mMutex);
     applyLogout();
+    if (!mApi.isFilesystemAvailable())
+    {
+        return fail(MCMD_NOTLOGGEDIN, "Not logged in.");
+    }
+    if (!mRestored)
+    {
+        // Commands are accepted a bit before restore() is called. Saving then would lose the buckets and keys
+        restoreFromConfiguration();
+    }
     const bool readOnly = getFlag(&flags, "read-only");
     const std::string newKey = getOption(&options, "add-key"), oldKey = getOption(&options, "del-key");
     const auto usage = [] { fail(MCMD_EARGS, "      " + std::string(getUsageStr("s3"))); };
@@ -217,7 +270,7 @@ void S3Command::execute(const std::vector<std::string>& words, const std::map<st
         {
             return usage();
         }
-        return newKey.empty() ? removeKey(oldKey) : addKey(newKey, getOption(&options, "buckets"), readOnly);
+        return newKey.empty() ? removeKey(oldKey) : addKey(newKey, getOption(&options, "buckets"), readOnly, getFlag(&flags, "no-buckets"));
     }
     if (getFlag(&flags, "d"))
     {
@@ -258,7 +311,16 @@ void S3Command::execute(const std::vector<std::string>& words, const std::map<st
 
 void S3Command::list()
 {
-    if (!mServer || mBuckets.empty())
+    if (!mServer && !mBuckets.empty())
+    {
+        OUTSTREAM << "The S3 server is not running: it could not be started, see the log. Ensure that port "
+                  << ConfigurationManager::getConfigurationValue("s3_port", DEFAULT_PORT) << " is free and restart MEGAcmd. Buckets:" << std::endl;
+        for (const auto& [name, bucket] : mBuckets)
+        {
+            OUTSTREAM << name << std::endl;
+        }
+    }
+    else if (mBuckets.empty())
     {
         OUTSTREAM << "No S3 buckets found" << std::endl;
     }
@@ -286,15 +348,24 @@ void S3Command::list()
             buckets += (buckets.empty() ? "" : ",") + b;
         }
         OUTSTREAM << key.mId << " " << key.mLabel << ": " << (key.mReadOnly ? "read only" : "read and write") << ", "
-                  << (buckets.empty() ? "all buckets" : buckets) << std::endl;
+                  << (key.mNoBuckets ? "only what bucket policies allow" : buckets.empty() ? "all buckets" : buckets) << std::endl;
     }
 }
 
-void S3Command::addKey(const std::string& label, const std::string& buckets, bool readOnly)
+void S3Command::addKey(const std::string& label, const std::string& buckets, bool readOnly, bool noBuckets)
 {
     if (!isValidLabel(label))
     {
         return fail(MCMD_EARGS, "Invalid name for the key: use letters, numbers, \"-\", \"_\" and \".\"");
+    }
+    // Policies can refer to keys by name
+    if (std::any_of(mKeys.begin(), mKeys.end(), [&label](const auto& k) { return k.mLabel == label || k.mId == label; }))
+    {
+        return fail(MCMD_EXISTS, "There is already an access key named \"" + label + "\"");
+    }
+    if (noBuckets && !buckets.empty())
+    {
+        return fail(MCMD_EARGS, "--buckets and --no-buckets cannot be used together");
     }
     std::set<std::string> scope;
     std::stringstream ss(buckets);
@@ -310,7 +381,8 @@ void S3Command::addKey(const std::string& label, const std::string& buckets, boo
     {
         return fail(MCMD_EARGS, "No buckets given"); // an empty scope would mean all of them
     }
-    const auto key = s3::AccessKey::generate(label, readOnly, scope);
+    auto key = s3::AccessKey::generate(label, readOnly, scope);
+    key.mNoBuckets = noBuckets;
     mKeys.push_back(key);
     save();
     OUTSTREAM << "Access key ID: " << key.mId << std::endl;

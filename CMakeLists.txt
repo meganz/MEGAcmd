@@ -212,6 +212,7 @@ if (USE_LIBUV)
     add_source_and_corresponding_header_to_target(LMegacmdServer
         PRIVATE
         "${ProjectDir}/src/s3_protocol.cpp"
+        "${ProjectDir}/src/s3_policy.cpp"
         "${ProjectDir}/src/s3_server.cpp"
         "${ProjectDir}/src/s3_mega_backend.cpp"
         "${ProjectDir}/src/s3_command.cpp"

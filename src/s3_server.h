@@ -16,6 +16,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -54,6 +55,11 @@ public:
 
     void setBuckets(std::map<std::string, Bucket> buckets);
     void setKeys(std::vector<AccessKey> keys);
+
+    // Bucket policies (JSON) by bucket. Clients can change them, and those of buckets that are removed are discarded:
+    // onChange gets them all, from any thread.
+    using Policies = std::map<std::string, std::string>;
+    void setPolicies(const Policies& policies, std::function<void(const Policies&)> onChange);
 
 private:
     class Impl;

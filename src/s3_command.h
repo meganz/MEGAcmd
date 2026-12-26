@@ -52,14 +52,15 @@ public:
 
 private:
     void list();
-    void addKey(const std::string& label, const std::string& buckets, bool readOnly);
+    void addKey(const std::string& label, const std::string& buckets, bool readOnly, bool noBuckets);
     void removeKey(const std::string& id);
     void serve(mega::MegaNode& node, const std::map<std::string, int>& flags, const std::map<std::string, std::string>& options);
     void stopServing(const std::string& what, const FindNode& findNode);
 
     bool startServer(int port, bool localOnly, std::string& error); // with mMutex locked
     void stopServer(); // with mMutex locked
-    void applyLogout(); // with mMutex locked
+    void applyLogout();
+    void restoreFromConfiguration(); // with mMutex locked
     void load();
     void save();
     std::string endpoint() const;
@@ -67,7 +68,8 @@ private:
     mega::MegaApi& mApi;
     std::mutex mMutex;
     std::unique_ptr<s3::Server> mServer;
-    std::map<std::string, s3::Bucket> mBuckets;
+    std::map<std::string, s3::Bucket> mBuckets; // their policies are kept by the server
+    bool mRestored = false; // whether they were loaded for the current session
     std::vector<s3::AccessKey> mKeys;
     bool mLocalOnly = true;
 

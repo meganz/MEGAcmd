@@ -689,6 +689,7 @@ void insertValidParamsPerCommand(set<string> *validParams, string thecommand, se
         validParams->insert("all");
         validParams->insert("public");
         validParams->insert("read-only");
+        validParams->insert("no-buckets");
         validOptValues->insert("port");
         validOptValues->insert("bucket");
         validOptValues->insert("add-key");
@@ -1930,7 +1931,7 @@ const char * getUsageStr(const char *command, const HelpFlags& flags)
     }
     if ((flags.haveLibuv || flags.showAll) && !strcmp(command, "s3"))
     {
-        return "s3 [-d (--all | (remotepath|bucket) ) ] [ remotepath [--bucket=NAME] [--read-only] [--port=PORT] [--public] ] [ --add-key=NAME [--buckets=BUCKET1,BUCKET2,...] [--read-only] ] [ --del-key=ACCESSKEYID ]";
+        return "s3 [-d (--all | (remotepath|bucket) ) ] [ remotepath [--bucket=NAME] [--read-only] [--port=PORT] [--public] ] [ --add-key=NAME [--buckets=BUCKET1,BUCKET2,... | --no-buckets] [--read-only] ] [ --del-key=ACCESSKEYID ]";
     }
     if ((flags.haveLibuv || flags.showAll) && !strcmp(command, "ftp"))
     {
@@ -2745,6 +2746,7 @@ string getHelpStr(const char *command, const HelpFlags& flags = {})
         os << " --port=PORT" << "\t" << "*Port to serve. DEFAULT= 4568" << endl;
         os << " --add-key=NAME" << "\t" << "Creates an access key, and prints its ID and secret" << endl;
         os << " --buckets=BUCKET1,BUCKET2,..." << "\t" << "With --add-key, the only buckets the key gives access to. DEFAULT= all, including future ones" << endl;
+        os << " --no-buckets" << "\t" << "With --add-key, the key only gives the access that bucket policies allow to it" << endl;
         os << " --del-key=ACCESSKEYID" << "\t" << "Removes an access key. It stops working at once" << endl;
         os << endl;
         os << "*These are only used when starting the server, i.e. with the first bucket." << endl;

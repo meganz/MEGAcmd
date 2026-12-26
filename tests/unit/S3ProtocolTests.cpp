@@ -18,6 +18,7 @@
 
 #include "TestUtils.h"
 #include "s3_mega_backend.h"
+#include "s3_policy.h"
 #include "s3_protocol.h"
 
 using namespace megacmd::s3;
@@ -279,11 +280,65 @@ TEST(S3ProtocolTest, accessKeySerialization)
     EXPECT_TRUE(copy->allowsBucket("photos"));
     EXPECT_FALSE(copy->allowsBucket("backups"));
 
+    AccessKey none = key;
+    none.mBuckets.clear();
+    none.mNoBuckets = true;
+    EXPECT_FALSE(AccessKey::deserialize(none.serialize())->allowsBucket("photos"));
+
     // Damaged entries must not become more powerful keys
     for (const char* bad : {"", "a:b:c:ro", "a:b:c:ro:", "a:b:c::x", "a:b:c:rw:,", "a:b::rw:*", "a::c:rw:*"})
     {
         EXPECT_FALSE(AccessKey::deserialize(bad)) << bad;
     }
+}
+
+TEST(S3ProtocolTest, wildcards)
+{
+    for (const auto& [pattern, text] : std::vector<std::pair<std::string, std::string>>{{"*", ""}, {"a*c", "abbc"}, {"a*c", "ac"}, {"a?c", "abc"}, {"*ab", "aab"}, {"a/*", "a/b/c"}})
+        EXPECT_TRUE(wildcardMatch(pattern, text)) << pattern << " " << text;
+    for (const auto& [pattern, text] : std::vector<std::pair<std::string, std::string>>{{"", "a"}, {"a", ""}, {"a?c", "ac"}, {"a*c", "abcd"}, {"a/*", "a"}, {"a/*", "ab/c"}})
+        EXPECT_FALSE(wildcardMatch(pattern, text)) << pattern << " " << text;
+}
+
+TEST(S3ProtocolTest, policies)
+{
+    using Decision = Policy::Decision;
+    const auto exists = [](const std::string& n) { return n == "cdn" || n == "app"; };
+    const auto statement = [](const std::string& effect, const std::string& principal, const std::string& action, const std::string& resource, const std::string& extra = "") {
+        return R"({"Effect":")" + effect + R"(","Principal":{"AWS":)" + principal + R"(},"Action":)" + action + R"(,"Resource":)" + resource + extra + "}";
+    };
+    const auto parse = [&exists](const std::string& statements) {
+        return Policy::parse(R"({"Version":"2012-10-17","Statement":)" + statements + "}", "photos", exists);
+    };
+    const std::string all = R"("arn:aws:s3:::photos/*")";
+    AccessKey cdn, app;
+    cdn.mId = "ID1"; cdn.mLabel = "cdn";
+    app.mId = "ID2"; app.mLabel = "app";
+
+    const Policy p = parse("[" + statement("Allow", R"(["cdn", "arn:aws:iam::123:user/app"])", R"(["s3:Get*", "S3:PUTOBJECT"])", all) + ","
+                           + statement("Deny", "\"app\"", "\"s3:*\"", R"("arn:aws:s3:::photos/private/*")") + "]");
+    EXPECT_EQ(p.evaluate(cdn, "s3:GetObject", "photos/a"), Decision::ALLOW);
+    EXPECT_EQ(p.evaluate(cdn, "s3:PutObject", "photos/private/a"), Decision::ALLOW);
+    EXPECT_EQ(p.evaluate(app, "s3:GetObject", "photos/a"), Decision::ALLOW);
+    EXPECT_EQ(p.evaluate(app, "s3:GetObject", "photos/private/a"), Decision::DENY);
+    EXPECT_EQ(p.evaluate(cdn, "s3:DeleteObject", "photos/a"), Decision::NONE);
+    EXPECT_EQ(p.evaluate(cdn, "s3:ListBucket", "photos"), Decision::NONE);
+
+    const std::string ok = statement("Allow", "\"cdn\"", "\"s3:GetObject\"", all);
+    EXPECT_EQ(errorCode([&] { parse(ok); }), "");
+    for (const std::string& bad : {
+             std::string("[]"), std::string("1"), ok + ok, "[" + ok + ",", std::string("[\"a\"]"),
+             statement("allow", "\"cdn\"", "\"s3:*\"", all), statement("Deny", "\"typo\"", "\"s3:*\"", all),
+             statement("Allow", "\"*\"", "\"s3:*\"", all), statement("Allow", "[]", "\"s3:*\"", all),
+             statement("Allow", "\"cdn\"", "\"iam:*\"", all), statement("Allow", "\"cdn\"", "\"s3:*\"", R"("arn:aws:s3:::photos2/*")"),
+             statement("Allow", "\"cdn\"", "\"s3:*\"", "\"*\""),
+             statement("Allow", "\"cdn\"", "\"s3:*\"", all, R"(,"Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}})"),
+             statement("Allow", "\"cdn\"", "\"s3:*\"", all, R"(,"Effect":"Deny")"),
+             std::string(R"({"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":)") + all + "}"})
+    {
+        EXPECT_EQ(errorCode([&] { parse(bad); }), "MalformedPolicy") << bad;
+    }
+    EXPECT_EQ(errorCode([&] { Policy::parse(std::string(1000, '['), "photos", exists); }), "MalformedPolicy");
 }
 
 TEST(S3ProtocolTest, nodeAttribute)

@@ -32,6 +32,7 @@
 #include <thread>
 
 #include "megacmdlogger.h"
+#include "s3_policy.h"
 
 namespace fs = std::filesystem;
 
@@ -856,6 +857,18 @@ public:
     {
         std::lock_guard<std::mutex> g(mMutex);
         mBuckets = std::move(buckets);
+        bool changed = false;
+        for (auto it = mPolicies.begin(); it != mPolicies.end();)
+        {
+            // Another folder could be served with the same name later
+            const bool gone = !mBuckets.count(it->first);
+            changed = changed || gone;
+            it = gone ? mPolicies.erase(it) : std::next(it);
+        }
+        if (changed)
+        {
+            policiesChanged();
+        }
     }
 
     void setKeys(std::vector<AccessKey> keys)
@@ -864,7 +877,31 @@ public:
         mKeys = std::move(keys);
     }
 
+    void setPolicies(const Policies& policies, std::function<void(const Policies&)> onChange)
+    {
+        std::lock_guard<std::mutex> g(mMutex);
+        mOnPolicies = std::move(onChange);
+        for (const auto& [bucket, json] : policies)
+        {
+            // The keys that it mentions may have been removed since
+            mPolicies[bucket] = Policy::parse(json, bucket, [](const std::string&) { return true; });
+        }
+    }
+
 private:
+    void policiesChanged() // with mMutex locked
+    {
+        Policies all;
+        for (const auto& [bucket, policy] : mPolicies)
+        {
+            all[bucket] = policy.document();
+        }
+        if (mOnPolicies)
+        {
+            mOnPolicies(all);
+        }
+    }
+
     struct Context
     {
         HttpRequest& req;
@@ -982,14 +1019,6 @@ private:
                             "x-amz-website", "x-amz-write-offset", "x-amz-if-", "x-amz-copy-source-server-side"});
     }
 
-    static void requireWrite(const Context& ctx)
-    {
-        if (ctx.auth.mKey.mReadOnly || ctx.target.mReadOnly)
-        {
-            throw S3Error(403, "AccessDenied", ctx.target.mReadOnly ? "The bucket is read only" : "The access key is read only");
-        }
-    }
-
     static int intQuery(const Context& ctx, const std::string& name, int def, int min, int max)
     {
         const auto* v = ctx.req.query(name);
@@ -1005,12 +1034,84 @@ private:
         return std::min(std::stoi(*v), max);
     }
 
-    Bucket findBucket(const AccessKey& key, const std::string& name)
+    static bool isPolicyAction(const std::string& action)
     {
-        if (!key.allowsBucket(name))
+        return action == "s3:GetBucketPolicy" || action == "s3:PutBucketPolicy" || action == "s3:DeleteBucketPolicy";
+    }
+
+    // The action, as named in policies, that a request needs permission for. Empty if there is no such operation
+    static std::string requiredAction(const Context& ctx, const std::string& method)
+    {
+        const auto& req = ctx.req;
+        if (!ctx.key.empty())
         {
-            throw S3Error(403, "AccessDenied", "Access Denied"); // whether it exists or not
+            if (method == "GET" || method == "HEAD")
+            {
+                return req.query("tagging") ? "s3:GetObjectTagging" : "s3:GetObject";
+            }
+            if (method == "DELETE")
+            {
+                return req.query("uploadId") ? "s3:AbortMultipartUpload" : "s3:DeleteObject";
+            }
+            return method == "PUT" || method == "POST" ? "s3:PutObject" : "";
         }
+        if (req.query("policy"))
+        {
+            return method == "GET" ? "s3:GetBucketPolicy" : method == "PUT" ? "s3:PutBucketPolicy" : method == "DELETE" ? "s3:DeleteBucketPolicy" : "";
+        }
+        if (method == "POST" && req.query("delete"))
+        {
+            return "s3:DeleteObject";
+        }
+        if (method == "GET" && req.query("location"))
+        {
+            return "s3:GetBucketLocation";
+        }
+        if (method == "GET" && req.query("versioning"))
+        {
+            return "s3:GetBucketVersioning";
+        }
+        return method == "GET" || method == "HEAD" ? "s3:ListBucket" : "";
+    }
+
+    /**
+     * Permissions come from the key itself or from the policy of the bucket, and a Deny in the policy prevails.
+     * Policies cannot make a read only key, or a read only bucket, writable.
+     * object: null when the action is about the bucket, or about several objects to be checked one by one
+     */
+    bool isAllowed(const AccessKey& key, const std::string& name, const Bucket* bucket, const std::string& action, const std::string* object)
+    {
+        const bool changesObjects = action == "s3:PutObject" || action == "s3:DeleteObject" || action == "s3:AbortMultipartUpload";
+        const bool changesPolicy = action == "s3:PutBucketPolicy" || action == "s3:DeleteBucketPolicy";
+        if ((changesObjects || changesPolicy) && key.mReadOnly)
+        {
+            return false;
+        }
+        if (changesObjects && bucket && bucket->mReadOnly)
+        {
+            return false;
+        }
+        if (isPolicyAction(action) && key.isAdmin())
+        {
+            return true; // even if denied: a wrong policy must be fixable
+        }
+        const bool own = key.allowsBucket(name) && !isPolicyAction(action);
+        std::lock_guard<std::mutex> g(mMutex);
+        const auto it = mPolicies.find(name);
+        if (it == mPolicies.end())
+        {
+            return own;
+        }
+        if (action == "s3:DeleteObject" && !object)
+        {
+            return own || it->second.mayAllow(key, action);
+        }
+        const auto decision = it->second.evaluate(key, action, object ? name + "/" + *object : name);
+        return decision == Policy::Decision::ALLOW || (own && decision == Policy::Decision::NONE);
+    }
+
+    Bucket authorize(const AccessKey& key, const std::string& name, const std::string& action, const std::string* object)
+    {
         std::optional<Bucket> bucket;
         {
             std::lock_guard<std::mutex> g(mMutex);
@@ -1019,6 +1120,10 @@ private:
             {
                 bucket = it->second;
             }
+        }
+        if (!isAllowed(key, name, bucket ? &*bucket : nullptr, action, object))
+        {
+            throw S3Error(403, "AccessDenied", "Access Denied"); // whether it exists or not
         }
         if (!bucket || !mBackend->rootExists(bucket->mRoot))
         {
@@ -1267,13 +1372,23 @@ private:
         {
             return createBucket(ctx);
         }
-        ctx.target = findBucket(ctx.auth.mKey, ctx.bucket);
+        const std::string action = requiredAction(ctx, method);
+        if (action.empty())
+        {
+            throw S3Error(501, "NotImplemented", "Not implemented");
+        }
+        ctx.target = authorize(ctx.auth.mKey, ctx.bucket, action, ctx.key.empty() ? nullptr : &ctx.key);
         return ctx.key.empty() ? handleBucket(ctx, method) : handleObject(ctx, method);
     }
 
     void handleBucket(Context& ctx, const std::string& method)
     {
         const auto& req = ctx.req;
+        if (req.query("policy"))
+        {
+            allowQuery(ctx, {"policy"});
+            return handlePolicy(ctx, method);
+        }
         if (method == "HEAD")
         {
             allowQuery(ctx, {});
@@ -1318,7 +1433,6 @@ private:
                              "response-content-disposition", "response-content-encoding"});
             return getObject(ctx);
         }
-        requireWrite(ctx);
         if (method == "PUT" && req.query("uploadId"))
         {
             allowQuery(ctx, {"uploadId", "partNumber"});
@@ -1356,6 +1470,50 @@ private:
 
     // ---- buckets
 
+    void handlePolicy(Context& ctx, const std::string& method)
+    {
+        if (method == "GET")
+        {
+            std::string document;
+            {
+                std::lock_guard<std::mutex> g(mMutex);
+                const auto it = mPolicies.find(ctx.bucket);
+                if (it == mPolicies.end())
+                {
+                    throw S3Error(404, "NoSuchBucketPolicy", "The bucket policy does not exist");
+                }
+                document = it->second.document();
+            }
+            return ctx.res.full(200, document, "application/json");
+        }
+        std::optional<Policy> policy;
+        if (method == "PUT")
+        {
+            const std::string document = receiveXml(ctx); // it is JSON, but received in the same way
+            policy = Policy::parse(document, ctx.bucket, [this](const std::string& principal) {
+                std::lock_guard<std::mutex> g(mMutex);
+                return std::any_of(mKeys.begin(), mKeys.end(), [&](const AccessKey& k) { return k.mId == principal || k.mLabel == principal; });
+            });
+        }
+        {
+            std::lock_guard<std::mutex> g(mMutex);
+            if (!mBuckets.count(ctx.bucket))
+            {
+                throw S3Error(404, "NoSuchBucket", "The specified bucket does not exist"); // removed meanwhile
+            }
+            if (policy)
+            {
+                mPolicies[ctx.bucket] = std::move(*policy);
+            }
+            else
+            {
+                mPolicies.erase(ctx.bucket);
+            }
+            policiesChanged();
+        }
+        ctx.res.full(204);
+    }
+
     void listBuckets(Context& ctx)
     {
         std::map<std::string, Bucket> buckets;
@@ -1366,7 +1524,7 @@ private:
         std::string out = std::string(XML_HEADER) + "<ListAllMyBucketsResult" + XMLNS + "><Owner><ID>megacmd</ID><DisplayName>megacmd</DisplayName></Owner><Buckets>";
         for (const auto& [name, bucket] : buckets)
         {
-            if (ctx.auth.mKey.allowsBucket(name) && startsWith(name, ctx.req.queryOr("prefix", "")) && mBackend->rootExists(bucket.mRoot))
+            if (isAllowed(ctx.auth.mKey, name, &bucket, "s3:ListBucket", nullptr) && startsWith(name, ctx.req.queryOr("prefix", "")) && mBackend->rootExists(bucket.mRoot))
             {
                 out += "<Bucket><Name>" + name + "</Name><CreationDate>" + isoDate(0) + "</CreationDate></Bucket>";
             }
@@ -1379,7 +1537,7 @@ private:
         // Buckets are created with the s3 command. Clients that create them just in case are happy with this answer.
         try
         {
-            findBucket(ctx.auth.mKey, ctx.bucket);
+            authorize(ctx.auth.mKey, ctx.bucket, "s3:ListBucket", nullptr);
         }
         catch (const S3Error& e)
         {
@@ -1743,7 +1901,7 @@ private:
         ctx.res.full(200);
     }
 
-    // Bucket and key. The caller has to check that the bucket is allowed, with findBucket
+    // Bucket and key. The caller has to authorize reading it
     static std::pair<std::string, std::string> copySource(const Context& ctx)
     {
         std::string source = uriDecode(ctx.req.header("x-amz-copy-source"));
@@ -1776,7 +1934,7 @@ private:
             throw S3Error(400, "InvalidRequest", "This copy request is illegal because it is trying to copy an object to itself without changing its metadata");
         }
         receiveXml(ctx); // there should not be any
-        const Object from = find(findBucket(ctx.auth.mKey, sourceBucket).mRoot, sourceKey);
+        const Object from = find(authorize(ctx.auth.mKey, sourceBucket, "s3:GetObject", &sourceKey).mRoot, sourceKey);
         Object to = from;
         if (isFolderMarker(ctx.key) != isFolderMarker(sourceKey))
         {
@@ -1796,7 +1954,6 @@ private:
 
     void deleteObjects(Context& ctx)
     {
-        requireWrite(ctx);
         refuseUnsupportedWrite(ctx);
         const std::string body = receiveXml(ctx);
         const auto keys = xmlElements(body, "Key");
@@ -1819,6 +1976,10 @@ private:
         {
             try
             {
+                if (!isAllowed(ctx.auth.mKey, ctx.bucket, &ctx.target, "s3:DeleteObject", &key))
+                {
+                    throw S3Error(403, "AccessDenied", "Access Denied");
+                }
                 remove(ctx.target.mRoot, key);
                 if (!isQuiet)
                 {
@@ -1926,7 +2087,7 @@ private:
     {
         const auto [sourceBucket, sourceKey] = copySource(ctx);
         receiveOptionalXml(ctx); // there should not be any
-        const Object from = find(findBucket(ctx.auth.mKey, sourceBucket).mRoot, sourceKey);
+        const Object from = find(authorize(ctx.auth.mKey, sourceBucket, "s3:GetObject", &sourceKey).mRoot, sourceKey);
         ByteRange range{0, from.mSize};
         if (ctx.req.has("x-amz-copy-source-range"))
         {
@@ -2117,6 +2278,8 @@ private:
     std::mutex mMutex;
     std::map<std::string, Bucket> mBuckets;
     std::vector<AccessKey> mKeys;
+    std::map<std::string, Policy> mPolicies;
+    std::function<void(const Policies&)> mOnPolicies;
     std::map<std::string, std::shared_ptr<MultipartUpload>> mUploads;
     Transport mTransport; // last: its threads use the rest
 };
@@ -2128,6 +2291,7 @@ bool Server::start(std::string& error) { return mImpl->start(error); }
 void Server::stop() { mImpl->stop(); }
 int Server::port() const { return mImpl->port(); }
 void Server::setBuckets(std::map<std::string, Bucket> buckets) { mImpl->setBuckets(std::move(buckets)); }
+void Server::setPolicies(const Policies& policies, std::function<void(const Policies&)> onChange) { mImpl->setPolicies(policies, std::move(onChange)); }
 void Server::setKeys(std::vector<AccessKey> keys) { mImpl->setKeys(std::move(keys)); }
 
 } // namespace megacmd::s3

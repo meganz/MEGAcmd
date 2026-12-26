@@ -225,6 +225,69 @@ TEST_F(S3ServerTest, scopes)
     EXPECT_EQ(element(request(mReader, "GET", "/photos/k"), "Code"), "InvalidAccessKeyId");
 }
 
+TEST_F(S3ServerTest, bucketPolicies)
+{
+    AccessKey guest = AccessKey::generate("guest", false, {});
+    guest.mNoBuckets = true;
+    mServer->setKeys({mAdmin, mReader, mWriter, guest});
+    Server::Policies saved;
+    mServer->setPolicies({}, [&saved](const Server::Policies& p) { saved = p; });
+    for (const std::string key : {"in/a", "in/b", "out"})
+    {
+        ASSERT_EQ(request(mAdmin, "PUT", "/photos/" + key, key).mStatus, 200);
+    }
+    const auto policy = [](const std::string& effect, const std::string& principal, const std::string& actions, const std::string& resource) {
+        return R"({"Statement":[{"Effect":")" + effect + R"(","Principal":{"AWS":")" + principal + R"("},"Action":)" + actions + R"(,"Resource":"arn:aws:s3:::photos)" + resource + "\"}]}";
+    };
+
+    G_SUBTEST << "Who can change them";
+    EXPECT_EQ(request(guest, "GET", "/photos/in/a").mStatus, 403);
+    const std::string grant = policy("Allow", "guest", R"(["s3:GetObject","s3:DeleteObject"])", "/in/*");
+    for (const auto& key : {mReader, mWriter, guest})
+    {
+        EXPECT_EQ(request(key, "PUT", "/photos?policy", grant).mStatus, 403);
+        EXPECT_EQ(request(key, "GET", "/photos?policy").mStatus, 403);
+        EXPECT_EQ(request(key, "DELETE", "/photos?policy").mStatus, 403);
+    }
+    EXPECT_EQ(element(request(mAdmin, "GET", "/photos?policy"), "Code"), "NoSuchBucketPolicy");
+    EXPECT_EQ(element(request(mAdmin, "PUT", "/photos?policy", "{}"), "Code"), "MalformedPolicy");
+    ASSERT_EQ(request(mAdmin, "PUT", "/photos?policy", grant).mStatus, 204);
+    EXPECT_EQ(request(mAdmin, "GET", "/photos?policy").mBody, grant);
+    EXPECT_EQ(saved["photos"], grant);
+
+    G_SUBTEST << "Allow";
+    EXPECT_EQ(request(guest, "GET", "/photos/in/a").mBody, "in/a");
+    EXPECT_EQ(request(guest, "GET", "/photos/out").mStatus, 403);
+    EXPECT_EQ(request(guest, "GET", "/photos").mStatus, 403);
+    EXPECT_EQ(request(guest, "PUT", "/photos/in/a", "x").mStatus, 403);
+    EXPECT_EQ(request(guest, "GET", "/backups/in/a").mStatus, 403);
+    const auto deleted = request(guest, "POST", "/photos?delete", "<Delete><Object><Key>in/b</Key></Object><Object><Key>out</Key></Object></Delete>");
+    EXPECT_THAT(deleted.mBody, HasSubstr("<Deleted><Key>in/b</Key></Deleted><Error><Key>out</Key><Code>AccessDenied</Code>"));
+    EXPECT_EQ(request(mAdmin, "GET", "/photos/out").mStatus, 200);
+
+    G_SUBTEST << "Read only prevails";
+    ASSERT_EQ(request(mAdmin, "PUT", "/photos?policy", policy("Allow", "cdn", "\"s3:*\"", "/*")).mStatus, 204);
+    EXPECT_EQ(request(mReader, "PUT", "/photos/out", "x").mStatus, 403);
+    EXPECT_EQ(request(mReader, "DELETE", "/photos/out").mStatus, 403);
+
+    G_SUBTEST << "Deny";
+    ASSERT_EQ(request(mAdmin, "PUT", "/photos?policy", policy("Deny", "app", "\"s3:GetObject\"", "/in/*")).mStatus, 204);
+    EXPECT_EQ(request(mWriter, "GET", "/photos/in/a").mStatus, 403);
+    EXPECT_EQ(request(mWriter, "PUT", "/photos/copy", "", {{"x-amz-copy-source", "/photos/in/a"}}).mStatus, 403);
+    EXPECT_EQ(request(mWriter, "GET", "/photos/out").mStatus, 200);
+    ASSERT_EQ(request(mAdmin, "PUT", "/photos?policy", policy("Deny", "admin", "\"*\"", "/*")).mStatus, 204);
+    EXPECT_EQ(request(mAdmin, "GET", "/photos/out").mStatus, 403);
+    EXPECT_EQ(request(mAdmin, "DELETE", "/photos?policy").mStatus, 204); // it can still be fixed
+    EXPECT_EQ(request(mAdmin, "GET", "/photos/out").mStatus, 200);
+
+    G_SUBTEST << "Discarded with the bucket";
+    ASSERT_EQ(request(mAdmin, "PUT", "/photos?policy", grant).mStatus, 204);
+    mServer->setBuckets({{"backups", {"r2", false}}});
+    EXPECT_TRUE(saved.empty());
+    mServer->setBuckets({{"photos", {"r2", false}}});
+    EXPECT_EQ(element(request(mAdmin, "GET", "/photos?policy"), "Code"), "NoSuchBucketPolicy");
+}
+
 TEST_F(S3ServerTest, buckets)
 {
     EXPECT_THAT(xmlElements(request(mAdmin, "GET", "/").mBody, "Name"), ElementsAre("backups", "frozen", "photos"));
