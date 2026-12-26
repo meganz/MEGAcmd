@@ -7,6 +7,11 @@ macro(load_megacmdserver_libraries)
             set(USE_PCRE 1)
         endif()
 
+        if (USE_LIBUV) # The SDK links it, but keeps its headers for itself
+            find_package(libuv REQUIRED)
+            target_link_libraries(LMegacmdServer PRIVATE $<IF:$<TARGET_EXISTS:libuv::uv_a>,libuv::uv_a,libuv::uv>)
+        endif()
+
         if (ENABLE_MEGACMD_TESTS)
             find_package(GTest CONFIG REQUIRED)
             target_link_libraries(LMegacmdTestsCommon PUBLIC GTest::gtest GTest::gmock)
@@ -19,6 +24,11 @@ macro(load_megacmdserver_libraries)
             pkg_check_modules(pcre REQUIRED IMPORTED_TARGET libpcre)
             target_link_libraries(LMegacmdServer PRIVATE PkgConfig::pcre)
             set(USE_PCRE 1)
+        endif()
+
+        if (USE_LIBUV)
+            pkg_check_modules(uv REQUIRED IMPORTED_TARGET libuv)
+            target_link_libraries(LMegacmdServer PRIVATE PkgConfig::uv)
         endif()
     endif()
 

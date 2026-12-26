@@ -31,6 +31,7 @@ namespace megacmd {
 class MegaCmdGlobalTransferListener;
 class MegaCmdMultiTransferListener;
 class MegaCmdSandbox;
+class S3Command;
 
 class MegaCmdExecuter
 {
@@ -48,6 +49,8 @@ private:
 
     DeferredSingleTrigger mDeferredSharedFoldersVerifier;
     SyncIssuesManager mSyncIssuesManager;
+
+    std::unique_ptr<S3Command> mS3; // null without libuv
 
     std::recursive_mutex mtxBackupsMap;
 

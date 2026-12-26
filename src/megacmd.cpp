@@ -683,6 +683,18 @@ void insertValidParamsPerCommand(set<string> *validParams, string thecommand, se
         validParams->insert("use-pcre");
 #endif
     }
+    else if ("s3" == thecommand)
+    {
+        validParams->insert("d");
+        validParams->insert("all");
+        validParams->insert("public");
+        validParams->insert("read-only");
+        validOptValues->insert("port");
+        validOptValues->insert("bucket");
+        validOptValues->insert("add-key");
+        validOptValues->insert("buckets");
+        validOptValues->insert("del-key");
+    }
     else if ("ftp" == thecommand)
     {
         validParams->insert("d");
@@ -1916,6 +1928,10 @@ const char * getUsageStr(const char *command, const HelpFlags& flags)
             return "webdav [-d (--all | remotepath ) ] [ remotepath [--port=PORT] [--public] [--tls --certificate=/path/to/certificate.pem --key=/path/to/certificate.key]]";
         }
     }
+    if ((flags.haveLibuv || flags.showAll) && !strcmp(command, "s3"))
+    {
+        return "s3 [-d (--all | (remotepath|bucket) ) ] [ remotepath [--bucket=NAME] [--read-only] [--port=PORT] [--public] ] [ --add-key=NAME [--buckets=BUCKET1,BUCKET2,...] [--read-only] ] [ --del-key=ACCESSKEYID ]";
+    }
     if ((flags.haveLibuv || flags.showAll) && !strcmp(command, "ftp"))
     {
         if (flags.usePcre || flags.showAll)
@@ -2708,6 +2724,35 @@ string getHelpStr(const char *command, const HelpFlags& flags = {})
         os << "*If you serve more than one location, these parameters will be ignored and use those of the first location served." << endl;
         os << " If you want to change those parameters, you need to stop serving all locations and configure them again." << endl;
         os << "Note: WEBDAV settings and locations will be saved for the next time you open MEGAcmd, but will be removed if you logout." << endl;
+        os << endl;
+        os << "Caveat: This functionality is in BETA state. It might not be available on all platforms. If you experience any issue with this, please contact: support@mega.io" << endl;
+        os << endl;
+    }
+    else if ((flags.haveLibuv || flags.showAll) && !strcmp(command, "s3"))
+    {
+        os << "Configures an S3 compatible server to serve folders in MEGA as buckets" << endl;
+        os << endl;
+        os << "Any folder can be a bucket, on any type of account. This is independent of MEGA S4: it neither needs it nor uses its container." << endl;
+        os << "The server will be running as long as MEGAcmd Server is." << endl;
+        os << "If no argument is given, it will list the buckets and the access keys." << endl;
+        os << endl;
+        os << "Options:" << endl;
+        os << " --d        " << "\t" << "Stops serving that bucket. The folder and its contents are kept" << endl;
+        os << " --all      " << "\t" << "When used with -d, stops serving all buckets (and stops the server). Access keys are kept" << endl;
+        os << " --bucket=NAME" << "\t" << "Name of the bucket. DEFAULT= the name of the folder, in lowercase" << endl;
+        os << " --read-only" << "\t" << "Refuse any change to the bucket or, with --add-key, any change made with that key" << endl;
+        os << " --public   " << "\t" << "*Allow access from outside localhost" << endl;
+        os << " --port=PORT" << "\t" << "*Port to serve. DEFAULT= 4568" << endl;
+        os << " --add-key=NAME" << "\t" << "Creates an access key, and prints its ID and secret" << endl;
+        os << " --buckets=BUCKET1,BUCKET2,..." << "\t" << "With --add-key, the only buckets the key gives access to. DEFAULT= all, including future ones" << endl;
+        os << " --del-key=ACCESSKEYID" << "\t" << "Removes an access key. It stops working at once" << endl;
+        os << endl;
+        os << "*These are only used when starting the server, i.e. with the first bucket." << endl;
+        os << "Note: connections are not encrypted. Use a reverse proxy with TLS if you need access from other machines." << endl;
+        os << "Note: deleted objects go to the rubbish bin, and overwritten ones are kept as versions if you have them enabled. Both use storage." << endl;
+        os << "Note: S3 buckets and keys will be saved for the next time you open MEGAcmd, but will be removed if you logout." << endl;
+        os << endl;
+        os << "See https://github.com/meganz/MEGAcmd/blob/master/contrib/docs/S3.md for the supported operations and examples." << endl;
         os << endl;
         os << "Caveat: This functionality is in BETA state. It might not be available on all platforms. If you experience any issue with this, please contact: support@mega.io" << endl;
         os << endl;
@@ -3517,6 +3562,7 @@ void printAvailableCommands(int extensive = 0, bool showAllOptions = false)
     {
         validCommandSet.emplace("webdav");
         validCommandSet.emplace("ftp");
+        validCommandSet.emplace("s3");
         validCommandSet.emplace("autocomplete");
         validCommandSet.emplace("codepage");
         validCommandSet.emplace("unicode");

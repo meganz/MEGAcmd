@@ -30,6 +30,11 @@
 #include "sync_command.h"
 #include "sync_ignore.h"
 #include "megacmd_fuse.h"
+#ifdef HAVE_LIBUV
+    #include "s3_command.h"
+#else
+    namespace megacmd { class S3Command {}; }
+#endif
 
 #include <iomanip>
 #include <limits>
@@ -213,6 +218,9 @@ MegaCmdExecuter::MegaCmdExecuter(MegaApi *api, MegaCmdLogger *loggerCMD, MegaCmd
     cwd = UNDEF;
     session = NULL;
 
+#ifdef HAVE_LIBUV
+    mS3 = std::make_unique<S3Command>(*api);
+#endif
 }
 
 MegaCmdExecuter::~MegaCmdExecuter()
@@ -223,6 +231,9 @@ MegaCmdExecuter::~MegaCmdExecuter()
 void MegaCmdExecuter::stopDeferredWork()
 {
     mDeferredSharedFoldersVerifier.stop();
+#ifdef HAVE_LIBUV
+    mS3->stop();
+#endif
 }
 
 // list available top-level nodes and contacts/incoming shares
@@ -2970,6 +2981,8 @@ void MegaCmdExecuter::fetchNodes(MegaApi *api, int clientID)
             LOG_err << "Failed to initialize FTP server. Ensure the port is free.";
         }
     }
+
+    mS3->restore();
 #endif
 }
 
@@ -2978,6 +2991,9 @@ void MegaCmdExecuter::actUponLogout(MegaApi& api, MegaError* e, bool keptSession
     if (e->getErrorCode() == MegaError::API_ESID || checkNoErrors(e, "logout"))
     {
         LOG_verbose << "actUponLogout logout ok";
+#ifdef HAVE_LIBUV
+        mS3->onLogout();
+#endif
         cwd = UNDEF;
         session.reset();
         mtxSyncMap.lock();
@@ -7607,6 +7623,10 @@ void MegaCmdExecuter::executecommand(vector<string> words, map<string, int> *clf
                 }
             }
         }
+    }
+    else if (words[0] == "s3")
+    {
+        mS3->execute(words, *clflags, *cloptions, [this](const std::string& path) { return nodebypath(path.c_str()); });
     }
     else if (words[0] == "ftp")
     {

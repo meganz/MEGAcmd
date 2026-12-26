@@ -113,6 +113,8 @@ webdav /path/to/myfile.mp4
 ```
 Further info on webdav and streaming [here](contrib/docs/WEBDAV.md).
 
+You can also serve folders as buckets for S3 clients. See [the tutorial](contrib/docs/S3.md).
+
 * **Mount a folder** in your MEGA account and use it as if it were a local folder (FUSE, in BETA):
 ```
 fuse-add /path/to/local/folder /path/mega/folder

@@ -98,7 +98,11 @@ enum confirmresponse
 static std::vector<std::string> validGlobalParameters {"v", "help"};
 static std::vector<std::string> localremotefolderpatterncommands {"sync", "fuse-add"};
 static std::vector<std::string> remotepatterncommands {"export", "attr"};
-static std::vector<std::string> remotefolderspatterncommands {"cd", "share"};
+static std::vector<std::string> remotefolderspatterncommands {"cd", "share"
+#ifdef HAVE_LIBUV
+                                                                      , "s3"
+#endif
+                                                                     };
 
 static std::vector<std::string> multipleremotepatterncommands {"ls", "tree", "mkdir", "rm", "du", "find", "mv", "deleteversions", "cat", "mediainfo"
 #ifdef HAVE_LIBUV
@@ -134,7 +138,7 @@ static std::vector<std::string> allValidCommands { "login", "signup", "confirm",
                              "cancel", "confirmcancel", "cat", "tree", "psa", "proxy", "sync-config", "configure",
                              "mediainfo"
 #ifdef HAVE_LIBUV
-                             , "webdav", "ftp"
+                             , "webdav", "ftp", "s3"
 #endif
                              , "backup"
                              , "deleteversions"

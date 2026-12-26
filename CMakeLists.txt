@@ -208,6 +208,16 @@ add_source_and_corresponding_header_to_target(LMegacmdServer
     "${ProjectDir}/src/megacmd_fuse.cpp"
 )
 
+if (USE_LIBUV)
+    add_source_and_corresponding_header_to_target(LMegacmdServer
+        PRIVATE
+        "${ProjectDir}/src/s3_protocol.cpp"
+        "${ProjectDir}/src/s3_server.cpp"
+        "${ProjectDir}/src/s3_mega_backend.cpp"
+        "${ProjectDir}/src/s3_command.cpp"
+    )
+endif()
+
 target_sources_conditional(LMegacmdServer
     FLAG APPLE
     PRIVATE
@@ -374,6 +384,13 @@ if (ENABLE_MEGACMD_TESTS)
         "${ProjectDir}/tests/unit/UtilsTests.cpp"
         "${ProjectDir}/tests/unit/main.cpp"
     )
+
+    if (USE_LIBUV)
+        add_source_and_corresponding_header_to_target(mega-cmd-tests-unit PRIVATE
+            "${ProjectDir}/tests/unit/S3ProtocolTests.cpp"
+            "${ProjectDir}/tests/unit/S3ServerTests.cpp"
+        )
+    endif()
 
     if(APPLE)
         target_link_libraries(mega-cmd-tests-unit PRIVATE "-framework Security" )
