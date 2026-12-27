@@ -235,6 +235,7 @@ Verbosity: You can increase the amount of information given by any command by pa
 * [`import`](contrib/docs/commands/import.md)`exportedlink [--password=PASSWORD] [remotepath]` Imports the contents of a remote link into user's cloud
 * [`share`](contrib/docs/commands/share.md)`[-p] [-d|-a --with=user@email.com [--level=LEVEL]] [remotepath] [--use-pcre] [--time-format=FORMAT]` Prints/Modifies the status of current shares
 * [`webdav`](contrib/docs/commands/webdav.md)`[-d (--all | remotepath ) ] [ remotepath [--port=PORT] [--public] [--tls --certificate=/path/to/certificate.pem --key=/path/to/certificate.key]] [--use-pcre]` Configures a WEBDAV server to serve a location in MEGA
+* [`s3`](contrib/docs/commands/s3.md)`[-d (--all | (remotepath|bucket) ) ] [ remotepath [--bucket=NAME] [--read-only] [--port=PORT] [--public] ] [ --add-key=NAME [--buckets=BUCKET1,BUCKET2,... | --no-buckets] [--read-only] ] [ --del-key=ACCESSKEYID ]` Configures an S3 compatible server to serve folders in MEGA as buckets
 
 ### FUSE (mount your cloud folder to the local system)
 * [`fuse-add`](contrib/docs/commands/fuse-add.md)`[--name=name] [--disabled] [--transient] [--read-only] [--integrity] localPath remotePath` Creates a new FUSE mount.
