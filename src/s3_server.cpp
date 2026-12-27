@@ -29,6 +29,7 @@
 #include <future>
 #include <mutex>
 #include <sstream>
+#include <system_error>
 #include <thread>
 
 #include "megacmdlogger.h"
@@ -46,7 +47,9 @@ constexpr size_t MAX_XML_BODY = 4 * 1024 * 1024;
 constexpr size_t MAX_USER_METADATA = 2 * 1024;
 constexpr uint64_t MAX_DRAINED = 64 * 1024 * 1024;
 constexpr int MAX_PART_NUMBER = 10000;
+constexpr std::ptrdiff_t MAX_UPLOADS = 1000; // in progress
 constexpr const char* XML_HEADER = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+const std::string OWNER = "<Owner><ID>megacmd</ID><DisplayName>megacmd</DisplayName></Owner>";
 constexpr const char* XMLNS = " xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"";
 
 int64_t now()
@@ -271,16 +274,14 @@ private:
         c->mTcp.data = c.get();
         c->mSelf = c;
         const bool accepted = !uv_accept(reinterpret_cast<uv_stream_t*>(&mListener), reinterpret_cast<uv_stream_t*>(&c->mTcp));
-        bool full;
+        bool full, admitted;
         {
             std::lock_guard<std::mutex> g(mMutex);
             full = mWorkers >= mMaxConnections;
-            if (accepted && !full && !mStopping)
-            {
-                ++mWorkers;
-            }
+            admitted = accepted && !full && !mStopping; // decided once: stop() waits for those counted
+            mWorkers += admitted ? 1 : 0;
         }
-        if (!accepted || full || mStopping)
+        if (!admitted)
         {
             LOG_warn << "S3: connection rejected" << (full ? ": too many of them" : "");
             close(*c);
@@ -289,7 +290,7 @@ private:
         uv_tcp_nodelay(&c->mTcp, 1);
         mConnections.push_back(c);
         startReading(*c);
-        std::thread([this, c] {
+        const auto work = [this, c] {
             mHandler(c);
             {
                 std::lock_guard<std::mutex> g(c->mMutex);
@@ -300,7 +301,19 @@ private:
             uv_async_send(&mAsync);
             --mWorkers;
             mWorkersCv.notify_all();
-        }).detach();
+        };
+        try
+        {
+            std::thread(work).detach();
+        }
+        catch (const std::system_error&)
+        {
+            LOG_err << "S3: connection rejected: there are no threads available";
+            close(*c);
+            std::lock_guard<std::mutex> g(mMutex);
+            --mWorkers;
+            mWorkersCv.notify_all();
+        }
     }
 
     void startReading(Connection& c)
@@ -486,9 +499,20 @@ public:
     bool readHeaders()
     {
         bool any = false;
+        std::chrono::steady_clock::time_point deadline;
         while (!mHeadersComplete)
         {
-            const std::string data = mTransport.read(mConnection, mTimeout);
+            int timeout = mTimeout;
+            if (any)
+            {
+                // For all of them, or sending a byte from time to time would keep the connection forever
+                timeout = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(deadline - std::chrono::steady_clock::now()).count());
+                if (timeout <= 0)
+                {
+                    return false;
+                }
+            }
+            const std::string data = mTransport.read(mConnection, timeout);
             if (data.empty())
             {
                 if (any)
@@ -497,7 +521,11 @@ public:
                 }
                 return false;
             }
-            any = true;
+            if (!any)
+            {
+                any = true;
+                deadline = std::chrono::steady_clock::now() + std::chrono::seconds(mTimeout);
+            }
             parse(data);
         }
         return true;
@@ -582,11 +610,7 @@ private:
             s.on_message_begin = [](http_parser* p) { return self(p).mComplete ? 1 : 0; }; // no pipelining
             s.on_url = [](http_parser* p, const char* at, size_t n) { self(p).mUrl.append(at, n); return 0; };
             s.on_header_field = [](http_parser* p, const char* at, size_t n) { self(p).onHeaderField(at, n); return 0; };
-            s.on_header_value = [](http_parser* p, const char* at, size_t n) {
-                self(p).mInValue = true;
-                self(p).mValue.append(at, n);
-                return 0;
-            };
+            s.on_header_value = [](http_parser* p, const char* at, size_t n) { self(p).onHeaderValue(at, n); return 0; };
             s.on_headers_complete = [](http_parser* p) { return self(p).onHeadersComplete(); };
             s.on_body = [](http_parser* p, const char* at, size_t n) { self(p).mBody.append(at, n); return 0; };
             s.on_message_complete = [](http_parser* p) { self(p).mComplete = true; return 0; };
@@ -605,8 +629,21 @@ private:
 
     static HttpRequest& self(http_parser* p) { return *static_cast<HttpRequest*>(p->data); }
 
+    void onHeaderValue(const char* at, size_t n)
+    {
+        if (!mHeadersComplete)
+        {
+            mInValue = true;
+            mValue.append(at, n);
+        }
+    }
+
     void onHeaderField(const char* at, size_t n)
     {
+        if (mHeadersComplete)
+        {
+            return; // HTTP trailers: they come after checking the signature, so they must not become headers
+        }
         if (mInValue)
         {
             addHeader();
@@ -645,6 +682,10 @@ private:
         mKeepAlive = http_should_keep_alive(&mParser) != 0;
         mAuth.mMethod = http_method_str(static_cast<http_method>(mParser.method));
         mChunkedTransfer = (mParser.flags & F_CHUNKED) != 0;
+        if (has("transfer-encoding") && !mChunkedTransfer)
+        {
+            return -1; // the parser ignores others, such as "gzip, chunked", but a proxy may not
+        }
         if (has("content-length"))
         {
             mContentLength = mParser.content_length == ULLONG_MAX ? 0 : mParser.content_length;
@@ -706,6 +747,10 @@ public:
         }
         for (const auto& [name, value] : mHeaders)
         {
+            if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c) || (c && std::strchr("!#$%&'*+-.^_`|~", c)); }))
+            {
+                throw S3Error(400, "InvalidArgument", "Invalid header name");
+            }
             // Values can come from the query or from attributes written by other clients
             if (std::any_of(value.begin(), value.end(), [](unsigned char c) { return (c < 0x20 && c != '\t') || c == 0x7f; }))
             {
@@ -807,12 +852,14 @@ struct Part
 
 struct MultipartUpload
 {
-    std::string mBucket, mKey, mAccessKeyId;
+    std::string mBucket, mRoot, mKey, mAccessKeyId;
     ObjectHeaders mHeaders;
     std::mutex mMutex; // protects what follows. Held while completing
     std::map<int, Part> mParts;
     bool mAborted = false;
     std::string mFinalEtag; // when completed
+    std::atomic<bool> mCompleted{false};
+    std::vector<std::pair<int, std::string>> mFinalParts;
     std::atomic<int64_t> mLastUsed{now()};
 };
 
@@ -840,6 +887,11 @@ public:
             return false;
         }
         fs::permissions(mOptions.mSpoolDir, fs::perms::owner_all, fs::perm_options::replace, ec);
+        if (ec)
+        {
+            error = "Cannot make " + mOptions.mSpoolDir.string() + " private: " + ec.message();
+            return false;
+        }
         return mTransport.start(mOptions.mLocalOnly, mOptions.mPort, error);
     }
 
@@ -857,10 +909,15 @@ public:
     {
         std::lock_guard<std::mutex> g(mMutex);
         mBuckets = std::move(buckets);
+        // Another folder could be served with the same name now, or later
+        for (auto it = mUploads.begin(); it != mUploads.end();)
+        {
+            const auto bucket = mBuckets.find(it->second->mBucket);
+            it = bucket == mBuckets.end() || bucket->second.mRoot != it->second->mRoot ? mUploads.erase(it) : std::next(it);
+        }
         bool changed = false;
         for (auto it = mPolicies.begin(); it != mPolicies.end();)
         {
-            // Another folder could be served with the same name later
             const bool gone = !mBuckets.count(it->first);
             changed = changed || gone;
             it = gone ? mPolicies.erase(it) : std::next(it);
@@ -1082,20 +1139,17 @@ private:
     bool isAllowed(const AccessKey& key, const std::string& name, const Bucket* bucket, const std::string& action, const std::string* object)
     {
         const bool changesObjects = action == "s3:PutObject" || action == "s3:DeleteObject" || action == "s3:AbortMultipartUpload";
-        const bool changesPolicy = action == "s3:PutBucketPolicy" || action == "s3:DeleteBucketPolicy";
-        if ((changesObjects || changesPolicy) && key.mReadOnly)
+        if (isPolicyAction(action))
+        {
+            // Whatever the policy says. If it could give this right, a limited key could then get any other.
+            // And if it could take it, there would be no way to fix a wrong policy.
+            return key.isAdmin();
+        }
+        if (changesObjects && (key.mReadOnly || (bucket && bucket->mReadOnly)))
         {
             return false;
         }
-        if (changesObjects && bucket && bucket->mReadOnly)
-        {
-            return false;
-        }
-        if (isPolicyAction(action) && key.isAdmin())
-        {
-            return true; // even if denied: a wrong policy must be fixable
-        }
-        const bool own = key.allowsBucket(name) && !isPolicyAction(action);
+        const bool own = key.allowsBucket(name);
         std::lock_guard<std::mutex> g(mMutex);
         const auto it = mPolicies.find(name);
         if (it == mPolicies.end())
@@ -1356,7 +1410,7 @@ private:
         }
         const size_t slash = path.find('/', 1);
         ctx.bucket = path.substr(1, slash == std::string::npos ? std::string::npos : slash - 1);
-        ctx.key = slash == std::string::npos ? "" : path.substr(slash + 1);
+        ctx.key = slash == std::string::npos ? "" : normalizeKey(path.substr(slash + 1));
 
         if (ctx.bucket.empty())
         {
@@ -1364,7 +1418,7 @@ private:
             {
                 throw S3Error(405, "MethodNotAllowed", "The specified method is not allowed against this resource");
             }
-            allowQuery(ctx, {"max-buckets", "prefix"});
+            allowQuery(ctx, {"max-buckets", "prefix", "continuation-token"});
             return listBuckets(ctx);
         }
 
@@ -1521,15 +1575,25 @@ private:
             std::lock_guard<std::mutex> g(mMutex);
             buckets = mBuckets;
         }
-        std::string out = std::string(XML_HEADER) + "<ListAllMyBucketsResult" + XMLNS + "><Owner><ID>megacmd</ID><DisplayName>megacmd</DisplayName></Owner><Buckets>";
+        const size_t max = static_cast<size_t>(intQuery(ctx, "max-buckets", 10000, 1, 10000));
+        const std::string prefix = ctx.req.queryOr("prefix", ""), after = ctx.req.queryOr("continuation-token", "");
+        std::string last, next; // the token is the last name listed
+        size_t count = 0;
+        std::string out = std::string(XML_HEADER) + "<ListAllMyBucketsResult" + XMLNS + ">" + OWNER + "<Buckets>";
         for (const auto& [name, bucket] : buckets)
         {
-            if (isAllowed(ctx.auth.mKey, name, &bucket, "s3:ListBucket", nullptr) && startsWith(name, ctx.req.queryOr("prefix", "")) && mBackend->rootExists(bucket.mRoot))
+            if (name > after && startsWith(name, prefix) && isAllowed(ctx.auth.mKey, name, &bucket, "s3:ListBucket", nullptr) && mBackend->rootExists(bucket.mRoot))
             {
+                if (count++ == max)
+                {
+                    next = "<ContinuationToken>" + last + "</ContinuationToken>";
+                    break;
+                }
+                last = name;
                 out += "<Bucket><Name>" + name + "</Name><CreationDate>" + isoDate(0) + "</CreationDate></Bucket>";
             }
         }
-        ctx.res.full(200, out + "</Buckets></ListAllMyBucketsResult>");
+        ctx.res.full(200, out + "</Buckets>" + next + "</ListAllMyBucketsResult>");
     }
 
     void createBucket(Context& ctx)
@@ -1557,6 +1621,15 @@ private:
         std::vector<std::pair<std::string, Object>> mItems; // common prefixes have mIsFolder set
         bool mTruncated = false;
     };
+
+    // Folders without contents are listed as empty objects whose key ends in "/", as S3 consoles do
+    static Object folderMarker(const Object& folder)
+    {
+        Object o;
+        o.mModified = folder.mModified;
+        o.mEtag = "d41d8cd98f00b204e9800998ecf8427e"; // md5 of nothing
+        return o;
+    }
 
     static bool addToListing(Listing& l, const std::string& key, const Object& object)
     {
@@ -1634,7 +1707,7 @@ private:
             {
                 folder.push_back(child->mName);
                 const auto grandchildren = mBackend->list(root, folder);
-                more = grandchildren && grandchildren->empty() ? addToListing(l, key, *child) : walk(l, root, folder, key);
+                more = grandchildren && grandchildren->empty() ? addToListing(l, key, folderMarker(*child)) : walk(l, root, folder, key);
                 folder.pop_back();
             }
             if (!more)
@@ -1697,6 +1770,7 @@ private:
         {
             out += "<EncodingType>url</EncodingType>";
         }
+        const std::string owner = !v2 || req.queryOr("fetch-owner", "") == "true" ? OWNER : "";
         const std::string last = l.mItems.empty() ? "" : l.mItems.back().first;
         if (v2)
         {
@@ -1727,7 +1801,7 @@ private:
             if (!o.mIsFolder)
             {
                 out += "<Contents><Key>" + encode(name) + "</Key><LastModified>" + isoDate(o.mModified) + "</LastModified><ETag>&quot;"
-                       + xmlEscape(o.mEtag) + "&quot;</ETag><Size>" + std::to_string(o.mSize) + "</Size><StorageClass>STANDARD</StorageClass></Contents>";
+                       + xmlEscape(o.mEtag) + "&quot;</ETag><Size>" + std::to_string(o.mSize) + "</Size>" + owner + "<StorageClass>STANDARD</StorageClass></Contents>";
             }
         }
         for (const auto& [name, o] : l.mItems)
@@ -1751,17 +1825,15 @@ private:
         return path;
     }
 
-    // Folders without contents are listed as empty objects whose key ends in "/", as S3 consoles do
     Object find(const std::string& root, const std::string& key)
     {
         if (isFolderMarker(key))
         {
+            const auto folder = mBackend->getFolder(root, folderPath(key));
             const auto children = mBackend->list(root, folderPath(key));
-            if (children && children->empty())
+            if (folder && children && children->empty())
             {
-                Object o;
-                o.mEtag = "d41d8cd98f00b204e9800998ecf8427e"; // md5 of nothing
-                return o;
+                return folderMarker(*folder);
             }
         }
         else if (auto o = mBackend->getFile(root, splitKey(key)))
@@ -1825,6 +1897,7 @@ private:
         }
 
         res.set("Accept-Ranges", "bytes");
+        res.set("X-Content-Type-Options", "nosniff");
         res.set("Content-Type", "binary/octet-stream");
         static const std::map<std::string, std::string> canonical = {
             {"content-type", "Content-Type"}, {"cache-control", "Cache-Control"}, {"content-disposition", "Content-Disposition"},
@@ -1914,7 +1987,7 @@ private:
         {
             throw S3Error(400, "InvalidArgument", "Invalid copy source");
         }
-        return {source.substr(0, slash), source.substr(slash + 1)};
+        return {source.substr(0, slash), normalizeKey(source.substr(slash + 1))};
     }
 
     void copyObject(Context& ctx)
@@ -1952,35 +2025,62 @@ private:
                               + "</LastModified><ETag>&quot;" + xmlEscape(to.mEtag) + "&quot;</ETag></CopyObjectResult>");
     }
 
+    static XmlElement rootElement(const std::string& body, const std::string& name)
+    {
+        XmlElement e = parseXml(body);
+        if (e.mName != name)
+        {
+            throw S3Error(400, "MalformedXML", "Expected " + name);
+        }
+        return e;
+    }
+
     void deleteObjects(Context& ctx)
     {
         refuseUnsupportedWrite(ctx);
         const std::string body = receiveXml(ctx);
-        const auto keys = xmlElements(body, "Key");
+        std::vector<std::string> keys;
+        bool isQuiet = false;
+        for (const auto& e : rootElement(body, "Delete").mChildren)
+        {
+            if (e.mName == "Quiet")
+            {
+                isQuiet = e.mText == "true";
+                continue;
+            }
+            if (e.mName != "Object")
+            {
+                throw S3Error(400, "MalformedXML", "Unexpected element: " + e.mName);
+            }
+            // Deleting the current object when asked for something more specific would be wrong
+            for (const auto& field : e.mChildren)
+            {
+                if (field.mName != "Key")
+                {
+                    throw S3Error(501, "NotImplemented", field.mName + " is not supported when deleting");
+                }
+            }
+            if (e.mChildren.size() != 1 || !e.mChildren[0].mChildren.empty())
+            {
+                throw S3Error(400, "MalformedXML", "Objects must have one key");
+            }
+            keys.push_back(e.mChildren[0].mText);
+        }
         if (keys.empty() || keys.size() > 1000)
         {
             throw S3Error(400, "MalformedXML", "Between 1 and 1000 keys are required");
         }
-        // Deleting the current object when asked for something more specific would be wrong
-        for (const char* tag : {"VersionId", "ETag", "LastModifiedTime", "Size"})
-        {
-            if (!xmlElements(body, tag).empty())
-            {
-                throw S3Error(501, "NotImplemented", std::string(tag) + " is not supported when deleting");
-            }
-        }
-        const auto quiet = xmlElements(body, "Quiet");
-        const bool isQuiet = !quiet.empty() && quiet[0] == "true";
         std::string out = std::string(XML_HEADER) + "<DeleteResult" + XMLNS + ">";
         for (const auto& key : keys)
         {
             try
             {
-                if (!isAllowed(ctx.auth.mKey, ctx.bucket, &ctx.target, "s3:DeleteObject", &key))
+                const std::string normalized = normalizeKey(key);
+                if (!isAllowed(ctx.auth.mKey, ctx.bucket, &ctx.target, "s3:DeleteObject", &normalized))
                 {
                     throw S3Error(403, "AccessDenied", "Access Denied");
                 }
-                remove(ctx.target.mRoot, key);
+                remove(ctx.target.mRoot, normalized);
                 if (!isQuiet)
                 {
                     out += "<Deleted><Key>" + xmlEscape(key) + "</Key></Deleted>";
@@ -2000,7 +2100,7 @@ private:
     {
         std::lock_guard<std::mutex> g(mMutex);
         const auto it = mUploads.find(*ctx.req.query("uploadId"));
-        if (it == mUploads.end() || it->second->mBucket != ctx.bucket || it->second->mKey != ctx.key
+        if (it == mUploads.end() || it->second->mBucket != ctx.bucket || it->second->mRoot != ctx.target.mRoot || it->second->mKey != ctx.key
             || it->second->mAccessKeyId != ctx.auth.mKey.mId)
         {
             throw S3Error(404, "NoSuchUpload", "The specified upload does not exist. It may have been aborted or completed, or MEGAcmd restarted");
@@ -2018,6 +2118,7 @@ private:
         }
         auto upload = std::make_shared<MultipartUpload>();
         upload->mBucket = ctx.bucket;
+        upload->mRoot = ctx.target.mRoot;
         upload->mKey = ctx.key;
         upload->mAccessKeyId = ctx.auth.mKey.mId;
         upload->mHeaders = objectHeaders(ctx);
@@ -2028,7 +2129,12 @@ private:
             // Forget abandoned uploads (and finished ones, kept to answer retries): their parts take disk space
             for (auto it = mUploads.begin(); it != mUploads.end();)
             {
-                it = it->second.use_count() == 1 && it->second->mLastUsed < now() - 24 * 3600 ? mUploads.erase(it) : std::next(it);
+                const int64_t maxAge = it->second->mCompleted ? 3600 : 24 * 3600;
+                it = it->second.use_count() == 1 && it->second->mLastUsed < now() - maxAge ? mUploads.erase(it) : std::next(it);
+            }
+            if (std::count_if(mUploads.begin(), mUploads.end(), [](const auto& u) { return !u.second->mCompleted; }) >= MAX_UPLOADS)
+            {
+                throw S3Error(503, "SlowDown", "There are too many multipart uploads in progress. Complete or abort some");
             }
             mUploads[id] = upload;
         }
@@ -2138,12 +2244,57 @@ private:
         ctx.res.full(204);
     }
 
+    // A checksum of the object given when completing the upload: of its contents, or of the checksums of its parts
+    struct WholeChecksum
+    {
+        std::string mName, mExpected;
+        bool mOfParts;
+        std::unique_ptr<Digest> mDigest;
+        std::string mPartValues;
+
+        WholeChecksum(const std::string& name, const std::string& value)
+            : mName(name), mExpected(value), mOfParts(value.find('-') != std::string::npos), mDigest(Digest::create(name))
+        {
+            if (!mDigest)
+            {
+                throw S3Error(501, "NotImplemented", "Unknown checksum: " + name);
+            }
+        }
+
+        void endPart()
+        {
+            if (mOfParts)
+            {
+                mPartValues += mDigest->final();
+                mDigest = Digest::create(mName);
+            }
+        }
+
+        void check(size_t parts)
+        {
+            std::string suffix;
+            if (mOfParts)
+            {
+                mDigest->update(mPartValues.data(), mPartValues.size());
+                suffix = "-" + std::to_string(parts);
+            }
+            if (base64Encode(mDigest->final()) + suffix != mExpected)
+            {
+                throw S3Error(400, "BadDigest", "The " + mName + " you specified did not match what we received");
+            }
+        }
+    };
+
     // Joins the parts and stores the object. Returns its etag
-    std::string finishUpload(MultipartUpload& upload, const std::string& root, const std::vector<std::string>& numbers, const std::vector<std::string>& etags)
+    std::string finishUpload(MultipartUpload& upload, const std::string& root, const std::vector<std::pair<int, std::string>>& requested, const Headers& checksums)
     {
         std::lock_guard<std::mutex> g(upload.mMutex);
         if (!upload.mFinalEtag.empty())
         {
+            if (requested != upload.mFinalParts)
+            {
+                throw S3Error(400, "InvalidPart", "The upload was already completed, with other parts");
+            }
             return upload.mFinalEtag; // a retry, after the client missed our answer
         }
         if (upload.mAborted)
@@ -2153,17 +2304,14 @@ private:
         // Check everything before the expensive part
         std::vector<const Part*> parts;
         int previous = 0;
-        for (const auto& n : numbers)
+        for (const auto& [number, etag] : requested)
         {
-            const int number = n.size() < 6 ? std::atoi(n.c_str()) : 0;
             if (number <= previous)
             {
                 throw S3Error(400, "InvalidPartOrder", "The list of parts was not in ascending order");
             }
             previous = number;
             const auto it = upload.mParts.find(number);
-            std::string etag = etags[parts.size()];
-            etag.erase(std::remove(etag.begin(), etag.end(), '"'), etag.end());
             if (it == upload.mParts.end() || etag != hexEncode(it->second.mMd5))
             {
                 throw S3Error(400, "InvalidPart", "One or more of the specified parts could not be found, or its entity tag did not match");
@@ -2176,6 +2324,11 @@ private:
             {
                 throw S3Error(400, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size");
             }
+        }
+        std::vector<WholeChecksum> whole;
+        for (const auto& [name, value] : checksums)
+        {
+            whole.emplace_back(name, value);
         }
         SpoolFile joined(mOptions.mSpoolDir);
         std::string md5s;
@@ -2192,6 +2345,10 @@ private:
                 {
                     in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
                     out.write(buffer.data(), in.gcount());
+                    for (auto& w : whole)
+                    {
+                        w.mDigest->update(buffer.data(), static_cast<size_t>(in.gcount()));
+                    }
                     checkSpool(out);
                     copied += static_cast<uint64_t>(in.gcount());
                 }
@@ -2199,14 +2356,24 @@ private:
                 {
                     throw S3Error(500, "InternalError", "A part could not be read back");
                 }
+                for (auto& w : whole)
+                {
+                    w.endPart();
+                }
             }
             out.close();
             checkSpool(out);
         }
+        for (auto& w : whole)
+        {
+            w.check(parts.size());
+        }
         auto digest = Digest::create("md5");
         digest->update(md5s.data(), md5s.size());
-        const std::string etag = hexEncode(digest->final()) + "-" + std::to_string(numbers.size());
+        const std::string etag = hexEncode(digest->final()) + "-" + std::to_string(requested.size());
         upload.mFinalEtag = mBackend->put(root, splitKey(upload.mKey), joined.path(), etag, upload.mHeaders).mEtag;
+        upload.mFinalParts = requested;
+        upload.mCompleted = true;
         upload.mParts.clear();
         return upload.mFinalEtag;
     }
@@ -2217,18 +2384,55 @@ private:
         const auto upload = findUpload(ctx);
         // Checksum headers are about the whole object here, not about this body
         Headers& headers = ctx.req.mAuth.mHeaders;
+        Headers checksums;
+        const std::string prefix = "x-amz-checksum-";
         for (auto it = headers.begin(); it != headers.end();)
         {
-            it = startsWith(it->first, "x-amz-checksum-") ? headers.erase(it) : std::next(it);
+            if (!startsWith(it->first, prefix))
+            {
+                ++it;
+                continue;
+            }
+            const std::string name = it->first.substr(prefix.size());
+            if (name != "type" && name != "algorithm")
+            {
+                checksums[name] = it->second;
+            }
+            it = headers.erase(it);
         }
-        const std::string body = receiveXml(ctx);
-        const auto numbers = xmlElements(body, "PartNumber"), etags = xmlElements(body, "ETag");
-        if (numbers.empty() || numbers.size() != etags.size())
+        std::vector<std::pair<int, std::string>> parts;
+        for (const auto& e : rootElement(receiveXml(ctx), "CompleteMultipartUpload").mChildren)
         {
-            throw S3Error(400, "MalformedXML", "The XML you provided was not well-formed");
+            std::string number, etag;
+            for (const auto& field : e.mChildren)
+            {
+                // Those of the parts were verified when they were received
+                if (field.mName == "PartNumber" && number.empty())
+                {
+                    number = field.mText;
+                }
+                else if (field.mName == "ETag" && etag.empty())
+                {
+                    etag = field.mText;
+                }
+                else if (!startsWith(field.mName, "Checksum"))
+                {
+                    throw S3Error(400, "MalformedXML", "Unexpected element: " + field.mName);
+                }
+            }
+            etag.erase(std::remove(etag.begin(), etag.end(), '"'), etag.end());
+            if (e.mName != "Part" || number.empty() || number.size() > 5 || number.find_first_not_of("0123456789") != std::string::npos || etag.empty())
+            {
+                throw S3Error(400, "MalformedXML", "Every part needs its number and ETag");
+            }
+            parts.emplace_back(std::atoi(number.c_str()), etag);
+        }
+        if (parts.empty())
+        {
+            throw S3Error(400, "MalformedXML", "You must specify at least one part");
         }
 
-        auto result = std::async(std::launch::async, [&] { return finishUpload(*upload, ctx.target.mRoot, numbers, etags); });
+        auto result = std::async(std::launch::async, [&] { return finishUpload(*upload, ctx.target.mRoot, parts, checksums); });
         // As S3 does: start answering before knowing the result and send whitespace, so that the client does not time out
         std::string start = XML_HEADER;
         while (result.wait_for(std::chrono::seconds(10)) != std::future_status::ready)

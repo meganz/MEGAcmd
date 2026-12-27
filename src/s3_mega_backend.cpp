@@ -15,6 +15,7 @@
 
 #include "s3_mega_backend.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -170,6 +171,12 @@ MegaHandle request(const std::atomic<bool>& interrupted, const std::string& what
     return pending->mHandle;
 }
 
+// Keeps the extension, that tells the SDK whether to create a thumbnail
+std::string stagingName(const std::string& name)
+{
+    return "s3-" + randomString(16, "abcdefghijklmnopqrstuvwxyz0123456789") + "-" + name;
+}
+
 } // namespace
 
 MegaBackend::MegaBackend(MegaApi& api) : mApi(api), mInterrupted(std::make_shared<std::atomic<bool>>(false)) {}
@@ -200,7 +207,15 @@ bool MegaBackend::decodeAttribute(const std::string& attribute, const std::strin
             return false;
         }
         etag = fields[1].first;
-        headers = ObjectHeaders(fields.begin() + 2, fields.end());
+        headers.clear();
+        for (auto it = fields.begin() + 2; it != fields.end(); ++it)
+        {
+            // Other clients, and other users in shared folders, can write anything here
+            if (isObjectHeader(it->first))
+            {
+                headers[it->first] = it->second;
+            }
+        }
         return true;
     }
     catch (const S3Error&)
@@ -224,6 +239,39 @@ bool MegaBackend::rootExists(const std::string& root)
     return getRoot(root) != nullptr;
 }
 
+MegaBackend::NodePtr MegaBackend::getWritableRoot(const std::string& root)
+{
+    NodePtr node = getRoot(root);
+    if (!node)
+    {
+        throw S3Error(404, "NoSuchBucket", "The folder of the bucket does not exist");
+    }
+    // Between accounts, moving a file is copying and deleting it: it cannot be prepared elsewhere, as commit() needs
+    if (mApi.getAccess(node.get()) != MegaShare::ACCESS_OWNER)
+    {
+        throw S3Error(403, "AccessDenied", "Folders shared by other users can only be read");
+    }
+    return node;
+}
+
+MegaBackend::NodePtr MegaBackend::getStagingFolder()
+{
+    NodePtr rubbish(mApi.getRubbishNode());
+    if (!rubbish)
+    {
+        throw S3Error(503, "ServiceUnavailable", "The rubbish bin is not available");
+    }
+    return rubbish;
+}
+
+std::mutex& MegaBackend::fileMutex(const std::string& name)
+{
+    // The folder is not considered, as that of a bucket can be inside that of another. The SDK normalizes names, so
+    // different ones may be the same file: that can only happen if they are not ASCII, and all those share a mutex.
+    const bool ascii = std::all_of(name.begin(), name.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+    return mFileMutexes[ascii ? std::hash<std::string>()(name) % mFileMutexes.size() : 0];
+}
+
 MegaBackend::NodePtr MegaBackend::findFolder(const std::string& root, const Path& folder)
 {
     NodePtr node = getRoot(root);
@@ -245,11 +293,7 @@ MegaBackend::NodePtr MegaBackend::makeFolders(const std::string& root, const Pat
         return existing;
     }
     std::lock_guard<std::mutex> g(mFoldersMutex);
-    NodePtr node = getRoot(root);
-    if (!node)
-    {
-        throw S3Error(404, "NoSuchBucket", "The folder of the bucket does not exist");
-    }
+    NodePtr node = getWritableRoot(root);
     for (const auto& name : folder)
     {
         NodePtr child(mApi.getChildNodeOfType(node.get(), name.c_str(), MegaNode::TYPE_FOLDER));
@@ -300,6 +344,12 @@ Object MegaBackend::toObject(MegaNode& node)
 std::optional<Object> MegaBackend::getFile(const std::string& root, const Path& path)
 {
     const NodePtr node = findFile(root, path);
+    return node ? std::optional<Object>(toObject(*node)) : std::nullopt;
+}
+
+std::optional<Object> MegaBackend::getFolder(const std::string& root, const Path& path)
+{
+    const NodePtr node = findFolder(root, path);
     return node ? std::optional<Object>(toObject(*node)) : std::nullopt;
 }
 
@@ -409,30 +459,49 @@ void MegaBackend::read(const Object& object, int64_t offset, int64_t length, con
     }
 }
 
-// Common to uploads and copies, once the node is in place
-Object MegaBackend::finish(MegaHandle handle, MegaHandle parent, const std::string& name, const std::string& etag, const ObjectHeaders& headers)
+void MegaBackend::setAttribute(MegaNode& node, const std::string& etag, const ObjectHeaders& headers)
 {
-    NodePtr node(mApi.getNodeByHandle(handle));
+    const std::string attribute = encodeAttribute(handleToString(node.getHandle()), etag, headers);
+    request(*mInterrupted, "set the attributes of an object", [&](MegaRequestListener* l) {
+        mApi.setCustomNodeAttribute(&node, ATTRIBUTE, attribute.c_str(), l);
+    });
+}
+
+// Common to uploads and copies, once the new file is in the staging folder
+Object MegaBackend::commit(MegaHandle staged, const std::string& root, const Path& path, const std::string& etag, const ObjectHeaders& headers)
+{
+    const std::string& name = path.back();
+    NodePtr node(mApi.getNodeByHandle(staged));
     if (!node)
     {
         throw S3Error(503, "ServiceUnavailable", "The new object is not available yet");
     }
-    const std::string attribute = encodeAttribute(handleToString(handle), etag, headers);
-    request(*mInterrupted, "set the attributes of an object", [&](MegaRequestListener* l) {
-        mApi.setCustomNodeAttribute(node.get(), ATTRIBUTE, attribute.c_str(), l);
-    });
+    setAttribute(*node, etag, headers);
 
-    // Normally the former object is now a version of the new one, or gone. Otherwise there would be two with that name.
-    const NodePtr folder(mApi.getNodeByHandle(parent));
-    for (int i = 0; folder && i < 16; ++i)
+    std::shared_lock<std::shared_mutex> tree(mTreeMutex);
+    const NodePtr parent = makeFolders(root, Path(path.begin(), path.end() - 1));
+    std::lock_guard<std::mutex> g(fileMutex(name));
+    const NodePtr former(mApi.getChildNodeOfType(parent.get(), name.c_str(), MegaNode::TYPE_FILE));
+    request(*mInterrupted, "move an object to its place", [&](MegaRequestListener* l) {
+        mApi.moveNode(node.get(), parent.get(), name.c_str(), l);
+    });
+    // The SDK does not tell if it could move but not rename. Names are normalized, so not to be compared with ours
+    node.reset(mApi.getNodeByHandle(staged));
+    const NodePtr found(former ? former->copy() : mApi.getChildNodeOfType(parent.get(), name.c_str(), MegaNode::TYPE_FILE));
+    if (!node || !node->getName() || !found || !found->getName() || std::string(node->getName()) != found->getName())
     {
-        const NodePtr other(mApi.getChildNodeOfType(folder.get(), name.c_str(), MegaNode::TYPE_FILE));
-        if (!other || other->getHandle() == handle)
+        if (node)
         {
-            break;
+            moveToRubbish(*node);
         }
-        moveToRubbish(*other);
+        throw S3Error(503, "ServiceUnavailable", "The new object could not be moved to its place");
     }
+    // MEGA allows files with the same name: the former one is still there
+    if (former)
+    {
+        moveToRubbish(*former);
+    }
+    removeFilesExcept(staged, *parent, name);
 
     Object o = toObject(*node);
     o.mEtag = etag;
@@ -443,11 +512,13 @@ Object MegaBackend::finish(MegaHandle handle, MegaHandle parent, const std::stri
 Object MegaBackend::put(const std::string& root, const Path& path, const std::filesystem::path& localFile,
                         const std::string& etag, const ObjectHeaders& headers)
 {
-    const NodePtr parent = makeFolders(root, Path(path.begin(), path.end() - 1));
+    getWritableRoot(root); // to fail before uploading
+    const NodePtr parent = getStagingFolder();
+    const std::string stagedName = stagingName(path.back());
     auto pending = std::make_shared<Pending>();
     std::shared_ptr<MegaCancelToken> token(MegaCancelToken::createInstance());
     MegaUploadOptions options;
-    options.fileName = path.back();
+    options.fileName = stagedName;
     mApi.startUpload(localFile.u8string(), parent.get(), token.get(), &options, new TransferListener(pending, token));
 
     MegaHandle handle;
@@ -472,7 +543,7 @@ Object MegaBackend::put(const std::string& root, const Path& path, const std::fi
         }
         handle = pending->mHandle;
     }
-    return finish(handle, parent->getHandle(), path.back(), etag, headers);
+    return commit(handle, root, path, etag, headers);
 }
 
 Object MegaBackend::copy(const Object& source, const std::string& root, const Path& path, const ObjectHeaders& headers)
@@ -482,49 +553,66 @@ Object MegaBackend::copy(const Object& source, const std::string& root, const Pa
     {
         throw S3Error(404, "NoSuchKey", "The specified key does not exist");
     }
-    const NodePtr parent = makeFolders(root, Path(path.begin(), path.end() - 1));
-    const NodePtr existing(mApi.getChildNodeOfType(parent.get(), path.back().c_str(), MegaNode::TYPE_FILE));
-    MegaHandle handle = node->getHandle();
-    if (!existing || existing->getHandle() != handle) // otherwise only the headers change
+    getWritableRoot(root);
+    const NodePtr existing = findFile(root, path);
+    if (existing && existing->getHandle() == node->getHandle()) // only the headers change
     {
-        handle = request(*mInterrupted, "copy an object", [&](MegaRequestListener* l) {
-            mApi.copyNode(node.get(), parent.get(), path.back().c_str(), l);
-        });
+        setAttribute(*node, source.mEtag, headers);
+        Object o = toObject(*node);
+        o.mHeaders = headers;
+        return o;
     }
-    return finish(handle, parent->getHandle(), path.back(), source.mEtag, headers);
+    // The name has to be new also because the SDK does not copy over a file that looks the same: it compares only
+    // the size, the time and a part of the content.
+    const NodePtr staging = getStagingFolder();
+    const MegaHandle handle = request(*mInterrupted, "copy an object", [&](MegaRequestListener* l) {
+        mApi.copyNode(node.get(), staging.get(), stagingName(path.back()).c_str(), l);
+    });
+    return commit(handle, root, path, source.mEtag, headers);
 }
 
 void MegaBackend::moveToRubbish(MegaNode& node)
 {
-    const NodePtr rubbish(mApi.getRubbishNode());
-    if (!rubbish)
-    {
-        throw S3Error(503, "ServiceUnavailable", "The rubbish bin is not available");
-    }
+    const NodePtr rubbish = getStagingFolder();
     request(*mInterrupted, "delete an object", [&](MegaRequestListener* l) { mApi.moveNode(&node, rubbish.get(), l); });
 }
 
-void MegaBackend::removeFile(const std::string& root, const Path& path)
+// To be called with the mutex of the file locked
+void MegaBackend::removeFilesExcept(MegaHandle handle, MegaNode& parent, const std::string& name)
 {
-    // More than one if there are repeated names
-    for (int i = 0; i < 16; ++i)
+    // Normally none or one, but MEGA allows more
+    for (int i = 0; i < 1000; ++i)
     {
-        const NodePtr node = findFile(root, path);
-        if (!node)
+        const NodePtr node(mApi.getChildNodeOfType(&parent, name.c_str(), MegaNode::TYPE_FILE));
+        if (!node || node->getHandle() == handle)
         {
             return;
         }
         moveToRubbish(*node);
     }
+    throw S3Error(503, "ServiceUnavailable", "There are too many files with that name. Try again to continue removing them");
+}
+
+void MegaBackend::removeFile(const std::string& root, const Path& path)
+{
+    getWritableRoot(root);
+    if (const NodePtr parent = findFolder(root, Path(path.begin(), path.end() - 1)))
+    {
+        std::lock_guard<std::mutex> g(fileMutex(path.back()));
+        removeFilesExcept(INVALID_HANDLE, *parent, path.back());
+    }
 }
 
 void MegaBackend::makeFolder(const std::string& root, const Path& folder)
 {
+    std::shared_lock<std::shared_mutex> tree(mTreeMutex);
     makeFolders(root, folder);
 }
 
 void MegaBackend::removeFolderIfEmpty(const std::string& root, const Path& folder)
 {
+    getWritableRoot(root);
+    std::lock_guard<std::shared_mutex> tree(mTreeMutex);
     const NodePtr node = findFolder(root, folder);
     if (node && !folder.empty() && mApi.getNumChildren(node.get()) == 0)
     {

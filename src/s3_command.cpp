@@ -52,6 +52,10 @@ void protectConfigurationFile()
     std::error_code ec;
     fs::permissions(ConfigurationManager::getConfigFolder() / "megacmd.cfg", fs::perms::owner_read | fs::perms::owner_write,
                     fs::perm_options::replace, ec);
+    if (ec)
+    {
+        LOG_warn << "Failed to make the configuration file, which has the S3 secrets, private: " << ec.message();
+    }
 #endif
 }
 
@@ -110,6 +114,13 @@ void S3Command::save()
     ConfigurationManager::savePropertyValueList("s3_buckets", buckets);
     protectConfigurationFile();
     ConfigurationManager::savePropertyValueList("s3_keys", keys);
+    if (mLoggedOut)
+    {
+        // The configuration may have been cleared before writing that, which must not reach the next account
+        ConfigurationManager::savePropertyValueList("s3_buckets", std::list<std::string>());
+        ConfigurationManager::savePropertyValueList("s3_keys", std::list<std::string>());
+        return;
+    }
     if (mServer)
     {
         mServer->setBuckets(mBuckets);
@@ -138,17 +149,17 @@ bool S3Command::startServer(int port, bool localOnly, std::string& error)
     server->setKeys(mKeys);
 
     s3::Server::Policies policies;
-    for (const auto& entry : ConfigurationManager::getConfigurationValueList("s3_policies"))
-    {
-        const size_t colon = entry.find(':');
-        const std::string bucket = entry.substr(0, colon);
-        if (colon != std::string::npos && mBuckets.count(bucket))
-        {
-            policies[bucket] = s3::uriDecode(entry.substr(colon + 1));
-        }
-    }
     try
     {
+        for (const auto& entry : ConfigurationManager::getConfigurationValueList("s3_policies"))
+        {
+            const size_t colon = entry.find(':');
+            const std::string bucket = entry.substr(0, colon);
+            if (colon != std::string::npos && mBuckets.count(bucket))
+            {
+                policies[bucket] = s3::uriDecode(entry.substr(colon + 1));
+            }
+        }
         // Called by the threads of the server, that stopServer waits for with mMutex locked: it must not be used there
         server->setPolicies(policies, [this](const s3::Server::Policies& all) {
             if (!mLoggedOut)
@@ -181,9 +192,10 @@ void S3Command::stopServer()
 
 void S3Command::applyLogout()
 {
-    if (mLoggedOut.exchange(false))
+    if (mLoggedOut)
     {
-        stopServer();
+        stopServer(); // before clearing the flag: requests in progress check it to not save policies
+        mLoggedOut = false;
         mBuckets.clear();
         mKeys.clear();
         mRestored = false;
@@ -407,6 +419,10 @@ void S3Command::serve(MegaNode& node, const std::map<std::string, int>& flags, c
     if (node.getType() == MegaNode::TYPE_FILE)
     {
         return fail(MCMD_INVALIDTYPE, "Only folders can be served as buckets");
+    }
+    if (!getFlag(&flags, "read-only") && mApi.getAccess(&node) != MegaShare::ACCESS_OWNER)
+    {
+        return fail(MCMD_NOTPERMITTED, "Folders shared by other users can only be served with --read-only");
     }
     std::string name = getOption(&options, "bucket");
     if (name.empty())

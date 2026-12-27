@@ -55,10 +55,12 @@ public:
 
     virtual bool rootExists(const std::string& root) = 0;
     virtual std::optional<Object> getFile(const std::string& root, const Path& path) = 0;
+    virtual std::optional<Object> getFolder(const std::string& root, const Path& path) = 0;
     // Files and folders right below a folder, with no repeated names within each type. nullopt if there is no such folder
     virtual std::optional<std::vector<Object>> list(const std::string& root, const Path& folder) = 0;
     virtual void read(const Object& object, int64_t offset, int64_t length, const Sink& sink) = 0;
-    // Creates missing folders, and replaces the file at once if it exists. The local file is still the caller's.
+    // Creates missing folders, and replaces the file at once if it exists: if it fails, the former one is still there.
+    // The local file is still the caller's.
     virtual Object put(const std::string& root, const Path& path, const std::filesystem::path& localFile,
                        const std::string& etag, const ObjectHeaders& headers) = 0;
     virtual Object copy(const Object& source, const std::string& root, const Path& path, const ObjectHeaders& headers) = 0;

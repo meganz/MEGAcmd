@@ -15,6 +15,9 @@
 
 #include "s3_protocol.h"
 
+#include <set>
+#include <memory>
+#include <cstdlib>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -28,6 +31,7 @@
 #include <cryptopp/misc.h>
 #include <cryptopp/osrng.h>
 #include <cryptopp/sha.h>
+#include <utf8proc/utf8proc.h>
 
 namespace megacmd::s3 {
 
@@ -390,34 +394,165 @@ static std::string xmlUnescape(std::string_view in)
     return out;
 }
 
-std::vector<std::string> xmlElements(std::string_view xml, const std::string& tag)
+namespace {
+
+class XmlParser
 {
-    // Comments and CDATA could hide an element from us, or show us one that is not there
-    if (xml.find("<!") != std::string_view::npos)
+    std::string_view mXml;
+    size_t mPos = 0;
+
+    [[noreturn]] static void malformed()
     {
-        throw S3Error(400, "MalformedXML", "Comments, CDATA and DOCTYPE are not supported");
+        throw S3Error(400, "MalformedXML", "The XML you provided was not well-formed");
     }
-    const std::string open = "<" + tag, close = "</" + tag + ">";
-    std::vector<std::string> out;
-    size_t pos = 0;
-    while ((pos = xml.find(open, pos)) != std::string_view::npos)
+
+    static bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+    char peek() const { return mPos < mXml.size() ? mXml[mPos] : '\0'; }
+
+    void skipSpace()
     {
-        const size_t after = pos + open.size();
-        if (after >= xml.size() || !std::strchr("> \t\r\n", xml[after]) || xml[after] == '\0')
+        while (isSpace(peek()))
         {
-            pos = after; // a longer name
-            continue;
+            ++mPos;
         }
-        const size_t start = xml.find('>', after);
-        const size_t end = start == std::string_view::npos ? start : xml.find(close, start);
-        if (end == std::string_view::npos)
-        {
-            throw S3Error(400, "MalformedXML", "The XML you provided was not well-formed");
-        }
-        out.push_back(xmlUnescape(xml.substr(start + 1, end - start - 1)));
-        pos = end + close.size();
     }
-    return out;
+
+    void expect(std::string_view text)
+    {
+        if (mXml.substr(mPos, text.size()) != text)
+        {
+            malformed();
+        }
+        mPos += text.size();
+    }
+
+    std::string name()
+    {
+        const size_t start = mPos;
+        while (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_' || peek() == '-' || peek() == '.' || peek() == ':')
+        {
+            ++mPos;
+        }
+        if (mPos == start)
+        {
+            malformed();
+        }
+        return std::string(mXml.substr(start, mPos - start));
+    }
+
+    // Returns whether the element is empty: <a/>
+    bool attributes()
+    {
+        for (;;)
+        {
+            const bool space = isSpace(peek());
+            skipSpace();
+            if (peek() == '>')
+            {
+                ++mPos;
+                return false;
+            }
+            if (peek() == '/')
+            {
+                expect("/>");
+                return true;
+            }
+            if (!space)
+            {
+                malformed();
+            }
+            name();
+            skipSpace();
+            expect("=");
+            skipSpace();
+            const char quote = peek();
+            const size_t end = quote == '"' || quote == '\'' ? mXml.find(quote, mPos + 1) : std::string_view::npos;
+            if (end == std::string_view::npos || mXml.substr(mPos, end - mPos).find('<') != std::string_view::npos)
+            {
+                malformed();
+            }
+            mPos = end + 1;
+        }
+    }
+
+    XmlElement element(int depth)
+    {
+        if (depth > 8)
+        {
+            malformed();
+        }
+        XmlElement e;
+        expect("<");
+        e.mName = name();
+        if (attributes())
+        {
+            return e;
+        }
+        for (;;)
+        {
+            const size_t next = mXml.find('<', mPos);
+            if (next == std::string_view::npos)
+            {
+                malformed();
+            }
+            e.mText += xmlUnescape(mXml.substr(mPos, next - mPos));
+            mPos = next;
+            if (mXml.substr(mPos, 2) == "</")
+            {
+                mPos += 2;
+                expect(e.mName);
+                skipSpace();
+                expect(">");
+                break;
+            }
+            e.mChildren.push_back(element(depth + 1));
+        }
+        if (!e.mChildren.empty())
+        {
+            if (!std::all_of(e.mText.begin(), e.mText.end(), isSpace))
+            {
+                malformed();
+            }
+            e.mText.clear();
+        }
+        return e;
+    }
+
+public:
+    explicit XmlParser(std::string_view xml) : mXml(xml) {}
+
+    XmlElement parse()
+    {
+        if (mXml.substr(0, 3) == "\xEF\xBB\xBF")
+        {
+            mPos = 3;
+        }
+        if (mXml.substr(mPos, 5) == "<?xml")
+        {
+            const size_t end = mXml.find("?>", mPos);
+            if (end == std::string_view::npos)
+            {
+                malformed();
+            }
+            mPos = end + 2;
+        }
+        skipSpace();
+        XmlElement e = element(0);
+        skipSpace();
+        if (mPos != mXml.size())
+        {
+            malformed();
+        }
+        return e;
+    }
+};
+
+} // namespace
+
+XmlElement parseXml(std::string_view xml)
+{
+    return XmlParser(xml).parse();
 }
 
 std::string hexEncode(std::string_view in)
@@ -518,6 +653,32 @@ bool isValidBucketName(const std::string& name)
         return false;
     }
     return std::all_of(name.begin(), name.end(), [&](char c) { return alnum(c) || c == '-' || c == '.'; });
+}
+
+std::string normalizeKey(const std::string& key)
+{
+    if (key.find('\0') != std::string::npos || key.size() > 1024)
+    {
+        throw S3Error(400, key.size() > 1024 ? "KeyTooLongError" : "InvalidArgument", "Keys are limited to 1024 bytes, without NUL");
+    }
+    const std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> normalized(
+        utf8proc_NFC(reinterpret_cast<const utf8proc_uint8_t*>(key.c_str())), &std::free);
+    if (!normalized)
+    {
+        throw S3Error(400, "InvalidArgument", "The key is not valid UTF-8");
+    }
+    return reinterpret_cast<const char*>(normalized.get());
+}
+
+bool isObjectHeader(const std::string& name)
+{
+    static const std::set<std::string> known = {"content-type", "cache-control", "content-disposition", "content-language", "content-encoding", "expires"};
+    const std::string prefix = "x-amz-meta-";
+    return known.count(name)
+           || (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0
+               && std::all_of(name.begin(), name.end(), [](char c) {
+                      return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c && std::strchr("!#$%&'*+-.^_`|~", c));
+                  }));
 }
 
 std::vector<std::string> splitKey(const std::string& key)
@@ -980,7 +1141,9 @@ void AwsChunkedDecoder::onTrailerLine()
         return;
     }
     const size_t colon = mLine.find(':');
-    if (!mExpectTrailer || colon == std::string::npos || mTrailers.size() > 16)
+    mTrailerBytes += mLine.size();
+    const bool finished = mTrailers.count("x-amz-trailer-signature") > 0; // nothing can follow the signature
+    if (!mExpectTrailer || colon == std::string::npos || finished || mTrailerBytes > 8192)
     {
         throw S3Error(400, "MalformedTrailerError", "Unexpected trailer");
     }
@@ -988,7 +1151,10 @@ void AwsChunkedDecoder::onTrailerLine()
     const std::string value = trimAndCollapse(mLine.substr(colon + 1));
     if (name != "x-amz-trailer-signature")
     {
-        mTrailers[name] = value;
+        if (!mTrailers.emplace(name, value).second)
+        {
+            throw S3Error(400, "MalformedTrailerError", "Repeated trailer");
+        }
         mCanonicalTrailers += name + ":" + value + "\n";
         return;
     }

@@ -19,6 +19,7 @@
 #include <cctype>
 #include <cstring>
 #include <map>
+#include <set>
 
 namespace megacmd::s3 {
 
@@ -209,6 +210,15 @@ std::vector<std::string> strings(const Value& v, const std::string& name)
     return out;
 }
 
+// Those that have an effect here, and others of AWS for operations that are always refused. The ones about policies are
+// missing on purpose: policies cannot give or take that right.
+const std::set<std::string> ACTIONS = {
+    "s3:getobject", "s3:getobjecttagging", "s3:putobject", "s3:deleteobject", "s3:abortmultipartupload", "s3:listbucket",
+    "s3:getbucketlocation", "s3:getbucketversioning",
+    "s3:getobjectversion", "s3:getobjectacl", "s3:getobjectattributes", "s3:putobjectacl", "s3:putobjecttagging",
+    "s3:deleteobjectversion", "s3:deleteobjecttagging", "s3:getbucketacl", "s3:listbucketversions",
+    "s3:listbucketmultipartuploads", "s3:listmultipartuploadparts"};
+
 std::string lower(std::string s)
 {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -219,6 +229,15 @@ std::string lower(std::string s)
 
 bool wildcardMatch(const std::string& pattern, const std::string& text)
 {
+    // "?" is a character, that can have several bytes in UTF-8
+    const auto next = [&text](size_t i) {
+        do
+        {
+            ++i;
+        }
+        while (i < text.size() && (static_cast<unsigned char>(text[i]) & 0xC0) == 0x80);
+        return i;
+    };
     size_t p = 0, t = 0, star = std::string::npos, resume = 0;
     while (t < text.size())
     {
@@ -227,7 +246,12 @@ bool wildcardMatch(const std::string& pattern, const std::string& text)
             star = p++;
             resume = t;
         }
-        else if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t]))
+        else if (p < pattern.size() && pattern[p] == '?')
+        {
+            ++p;
+            t = next(t);
+        }
+        else if (p < pattern.size() && pattern[p] == text[t])
         {
             ++p;
             ++t;
@@ -235,7 +259,8 @@ bool wildcardMatch(const std::string& pattern, const std::string& text)
         else if (star != std::string::npos)
         {
             p = star + 1;
-            t = ++resume;
+            resume = next(resume);
+            t = resume;
         }
         else
         {
@@ -306,15 +331,29 @@ Policy Policy::parse(const std::string& json, const std::string& bucket, const P
 
         for (const auto& action : strings(member(s, "Action"), "Action"))
         {
-            if (action != "*" && lower(action).compare(0, 3, "s3:") != 0)
+            // A typo in a Deny would go unnoticed
+            const std::string pattern = lower(action);
+            if (std::none_of(ACTIONS.begin(), ACTIONS.end(), [&pattern](const std::string& a) { return wildcardMatch(pattern, a); }))
             {
-                malformed("Invalid action: " + action);
+                malformed("Invalid or unsupported action: " + action);
             }
             out.mActions.push_back(lower(action));
         }
         for (const auto& resource : strings(member(s, "Resource"), "Resource"))
         {
-            const std::string name = resource.compare(0, S3_ARN.size(), S3_ARN) == 0 ? resource.substr(S3_ARN.size()) : "";
+            if (resource.find("${") != std::string::npos)
+            {
+                malformed("Policy variables are not supported: " + resource);
+            }
+            std::string name = resource.compare(0, S3_ARN.size(), S3_ARN) == 0 ? resource.substr(S3_ARN.size()) : "";
+            try
+            {
+                name = normalizeKey(name); // as the keys it is compared with
+            }
+            catch (const S3Error& e)
+            {
+                malformed(e.what());
+            }
             if (name != bucket && name.compare(0, bucket.size() + 1, bucket + "/") != 0)
             {
                 malformed("Policy has invalid resource: use " + S3_ARN + bucket + " or " + S3_ARN + bucket + "/*");

@@ -48,8 +48,19 @@ std::string uriEncode(std::string_view in, bool encodeSlash = true);
 std::string uriDecode(std::string_view in); // throws S3Error if malformed
 Query parseQuery(std::string_view raw);
 std::string xmlEscape(std::string_view in);
-// Text of every <tag> found, with entities resolved. Only meant for the flat documents S3 clients send.
-std::vector<std::string> xmlElements(std::string_view xml, const std::string& tag);
+struct XmlElement
+{
+    std::string mName;
+    std::string mText; // empty if it has children
+    std::vector<XmlElement> mChildren;
+};
+XmlElement parseXml(std::string_view xml); // without comments, CDATA or DOCTYPE. Attributes are ignored
+
+// The form (Unicode NFC) in which MEGA looks for names. Keys have to be in it before checking permissions: otherwise
+// policies could be evaded by writing the name in another way. Throws S3Error if it is not UTF-8.
+std::string normalizeKey(const std::string& key);
+// Whether a header (in lowercase) is kept with the objects, and sent back when reading them
+bool isObjectHeader(const std::string& name);
 
 std::string hexEncode(std::string_view bytes);
 std::string base64Encode(std::string_view bytes);
@@ -169,6 +180,7 @@ private:
     State mState = State::SIZE_LINE;
     std::string mLine;
     uint64_t mRemaining = 0;
+    size_t mTrailerBytes = 0;
     std::string mChunkSignature;
     std::string mPreviousSignature;
     std::unique_ptr<Digest> mChunkHash;

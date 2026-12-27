@@ -58,6 +58,14 @@ class S3MemoryBackend : public megacmd::s3::Backend
         out.pop_back();
         return out;
     }
+    static Object folderObject(const std::string& name)
+    {
+        Object o;
+        o.mIsFolder = true;
+        o.mName = name;
+        o.mModified = 1600000000;
+        return o;
+    }
     void addFolders(const std::string& root, const Path& path)
     {
         for (size_t i = 0; i <= path.size(); ++i)
@@ -102,6 +110,11 @@ public:
         const auto it = mFiles.find(file(root, path));
         return it == mFiles.end() ? std::nullopt : std::optional<Object>(it->second.mObject);
     }
+    std::optional<Object> getFolder(const std::string& root, const Path& path) override
+    {
+        std::lock_guard<std::mutex> g(mMutex);
+        return mFolders.count(join(root, path)) ? std::optional<Object>(folderObject(path.back())) : std::nullopt;
+    }
     std::optional<std::vector<Object>> list(const std::string& root, const Path& folder) override
     {
         std::lock_guard<std::mutex> g(mMutex);
@@ -115,10 +128,7 @@ public:
         {
             if (f.size() > base.size() && f.compare(0, base.size(), base) == 0 && f.find('/', base.size()) == f.size() - 1)
             {
-                Object o;
-                o.mIsFolder = true;
-                o.mName = f.substr(base.size(), f.size() - base.size() - 1);
-                out.push_back(o);
+                out.push_back(folderObject(f.substr(base.size(), f.size() - base.size() - 1)));
             }
         }
         for (const auto& [name, f] : mFiles)

@@ -218,11 +218,20 @@ TEST(S3ProtocolTest, uri)
 
 TEST(S3ProtocolTest, xml)
 {
-    EXPECT_THAT(xmlElements("<Delete><Object><Key>a&amp;b&#x20;&#241;</Key></Object><Object><Key>c</Key></Object><KeyCount>1</KeyCount></Delete>", "Key"),
-                testing::ElementsAre("a&b ñ", "c"));
-    EXPECT_EQ(errorCode([] { xmlElements("<!-- <Key>a</Key> -->", "Key"); }), "MalformedXML");
-    EXPECT_EQ(errorCode([] { xmlElements("<Key>a", "Key"); }), "MalformedXML");
-    EXPECT_EQ(errorCode([] { xmlElements("<Key>&nope;</Key>", "Key"); }), "MalformedXML");
+    const auto xml = parseXml("\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<Delete xmlns=\"a>b\" x = '1'>\n <Object><Key>a&amp;b&#x20;&#241;</Key></Object><Quiet/><Object >\t<Key> c </Key></Object >\n</Delete>\n");
+    EXPECT_EQ(xml.mName, "Delete");
+    ASSERT_EQ(xml.mChildren.size(), 3u);
+    EXPECT_EQ(xml.mChildren[0].mChildren.at(0).mText, "a&b \xC3\xB1");
+    EXPECT_EQ(xml.mChildren[1].mName, "Quiet");
+    EXPECT_EQ(xml.mChildren[2].mChildren.at(0).mText, " c ");
+    for (const std::string bad : {"", "a", "<a>", "<a></b>", "<a><b></a></b>", "<a/><b/>", "<a>x<b/></a>", "<a>&nope;</a>", "<!-- c --><a/>", "<a><!-- c --></a>",
+                                  "<a><![CDATA[x]]></a>", "<!DOCTYPE a><a/>", "<a b></a>", "<a b=\"1></a>", "<a b=\"1\"c=\"2\"/>", "< a/>", "<a/", "<a></a", "<?xml <a/>"})
+    {
+        EXPECT_EQ(errorCode([&] { parseXml(bad); }), "MalformedXML") << bad;
+    }
+    std::string deep;
+    for (int k = 0; k < 100000; ++k) deep += "<a>";
+    EXPECT_EQ(errorCode([&] { parseXml(deep); }), "MalformedXML");
     EXPECT_EQ(xmlEscape("<a&\"b\">"), "&lt;a&amp;&quot;b&quot;&gt;");
 }
 
@@ -292,11 +301,31 @@ TEST(S3ProtocolTest, accessKeySerialization)
     }
 }
 
+TEST(S3ProtocolTest, normalizedKeys)
+{
+    EXPECT_EQ(normalizeKey("a/\xC3\xA9"), "a/\xC3\xA9");
+    EXPECT_EQ(normalizeKey("a/e\xCC\x81"), "a/\xC3\xA9");
+    EXPECT_EQ(normalizeKey("\xE2\x84\xAA"), "K"); // Kelvin sign
+    EXPECT_EQ(normalizeKey(""), "");
+    for (const std::string& bad : {std::string("a\xFF"), std::string("a\xC3"), std::string("a\0b", 3)})
+    {
+        EXPECT_EQ(errorCode([&] { normalizeKey(bad); }), "InvalidArgument");
+    }
+}
+
+TEST(S3ProtocolTest, objectHeaders)
+{
+    for (const char* good : {"content-type", "x-amz-meta-a", "x-amz-meta-a_b.c-1"})
+        EXPECT_TRUE(isObjectHeader(good)) << good;
+    for (const char* bad : {"", "content-length", "transfer-encoding", "set-cookie", "x-amz-meta-", "x-amz-meta-a\r\nb", "x-amz-meta-a:b", "x-amz-meta-a b", "Content-Type"})
+        EXPECT_FALSE(isObjectHeader(bad)) << bad;
+}
+
 TEST(S3ProtocolTest, wildcards)
 {
-    for (const auto& [pattern, text] : std::vector<std::pair<std::string, std::string>>{{"*", ""}, {"a*c", "abbc"}, {"a*c", "ac"}, {"a?c", "abc"}, {"*ab", "aab"}, {"a/*", "a/b/c"}})
+    for (const auto& [pattern, text] : std::vector<std::pair<std::string, std::string>>{{"*", ""}, {"a*c", "abbc"}, {"a*c", "ac"}, {"a?c", "abc"}, {"*ab", "aab"}, {"a/*", "a/b/c"}, {"a?c", "a\xC3\xB1""c"}, {"*?", "\xC3\xB1"}})
         EXPECT_TRUE(wildcardMatch(pattern, text)) << pattern << " " << text;
-    for (const auto& [pattern, text] : std::vector<std::pair<std::string, std::string>>{{"", "a"}, {"a", ""}, {"a?c", "ac"}, {"a*c", "abcd"}, {"a/*", "a"}, {"a/*", "ab/c"}})
+    for (const auto& [pattern, text] : std::vector<std::pair<std::string, std::string>>{{"", "a"}, {"a", ""}, {"a?c", "ac"}, {"a*c", "abcd"}, {"a/*", "a"}, {"a/*", "ab/c"}, {"??", "\xC3\xB1"}})
         EXPECT_FALSE(wildcardMatch(pattern, text)) << pattern << " " << text;
 }
 
@@ -332,6 +361,9 @@ TEST(S3ProtocolTest, policies)
              statement("Allow", "\"*\"", "\"s3:*\"", all), statement("Allow", "[]", "\"s3:*\"", all),
              statement("Allow", "\"cdn\"", "\"iam:*\"", all), statement("Allow", "\"cdn\"", "\"s3:*\"", R"("arn:aws:s3:::photos2/*")"),
              statement("Allow", "\"cdn\"", "\"s3:*\"", "\"*\""),
+             statement("Deny", "\"cdn\"", "\"s3:GetObjects\"", all), statement("Allow", "\"cdn\"", "\"s3:PutBucketPolicy\"", all),
+             statement("Deny", "\"cdn\"", "\"s3:*\"", R"("arn:aws:s3:::photos/${aws:username}/*")"),
+             statement("Deny", "\"cdn\"", "\"s3:*\"", "\"arn:aws:s3:::photos/\xFF\""),
              statement("Allow", "\"cdn\"", "\"s3:*\"", all, R"(,"Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}})"),
              statement("Allow", "\"cdn\"", "\"s3:*\"", all, R"(,"Effect":"Deny")"),
              std::string(R"({"Effect":"Allow","Principal":"*","Action":"s3:*","Resource":)") + all + "}"})
@@ -350,6 +382,10 @@ TEST(S3ProtocolTest, nodeAttribute)
     ASSERT_TRUE(MegaBackend::decodeAttribute(attribute, "AbCdEfGh", etag, decoded));
     EXPECT_EQ(etag, "0123-2");
     EXPECT_EQ(decoded, headers);
+    // Other clients can write anything there, but it must not become a header
+    const std::string evil = "AbCdEfGh&e&content-length=1&x%0D%0Aset-cookie=1&x-amz-meta-ok=1";
+    ASSERT_TRUE(MegaBackend::decodeAttribute(evil, "AbCdEfGh", etag, decoded));
+    EXPECT_EQ(decoded, (ObjectHeaders{{"x-amz-meta-ok", "1"}}));
     // A new version made by another client inherits the attribute, but not the contents
     EXPECT_FALSE(MegaBackend::decodeAttribute(attribute, "other", etag, decoded));
 }
